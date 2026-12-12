@@ -35,13 +35,14 @@ import sys
 
 #: The minimum that has the API this project was written against.
 #:
-#: ``0.4.2`` is the version that added ``midi.open_remembered_or_swept``'s
-#: ``on_fallback`` hook, the per-file ownership guard in the settings cache,
-#: and the ``__version__`` whose absence used to be undetectable.
-MINIMUM = (0, 4, 2)
+#: ``0.6.0`` is the version this project is written against. It includes
+#: the 0.4.2 additions: ``midi.open_remembered_or_swept``'s ``on_fallback``
+#: hook, the per-file ownership guard in the settings cache, and the
+#: ``__version__`` whose absence used to be undetectable.
+MINIMUM = (0, 6, 0)
 
 #: Where to get it; on PyPI since 0.2.0.
-SOURCE = "vinsynlib>=0.4.2"
+SOURCE = "vinsynlib>=0.6.0"
 
 
 def _release_parts(version: str, width: int) -> tuple[int, ...] | None:

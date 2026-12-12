@@ -76,6 +76,7 @@ import rtmidi  # noqa: E402
 from vinsynlib import midi
 
 from xv import banks
+from xv import layouts
 from xv import messages as m
 
 #: Local settings, gitignored. Re-exported here so ``xv.bridge`` keeps its
@@ -1666,6 +1667,34 @@ class XvBridge:
             if on_progress is not None:
                 on_progress(index, total)
         return out
+
+    def read_record(
+        self,
+        kind: str,
+        base: Sequence[int],
+        *,
+        timeout: Optional[float] = None,
+        lock=None,
+    ) -> bytes:
+        if kind not in layouts.LAYOUTS:
+            raise ValueError(f"unknown record kind: {kind!r}")
+        layout = layouts.LAYOUTS[kind]
+        out = bytearray()
+        for block in layout.blocks:
+            address = m.address_add(base, block.offset)
+            if lock is not None:
+                with lock:
+                    data = self.request(address, block.size, timeout=timeout)
+            else:
+                data = self.request(address, block.size, timeout=timeout)
+            if len(data) != block.size:
+                raise DeviceError(
+                    f"block {block.label} at "
+                    f"{'.'.join(f'{b:02X}' for b in address)} returned "
+                    f"{len(data)} bytes, expected {block.size}"
+                )
+            out.extend(data)
+        return bytes(out)
 
     def write_performance_blocks(
         self,

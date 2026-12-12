@@ -36,6 +36,7 @@ from dataclasses import replace
 from typing import Dict, Iterable, List, Optional
 
 from xv import banks
+from xv import layouts
 from xv import messages as m
 
 __all__ = ["DemoBridge", "DEMO_DEVICE_ID"]
@@ -154,6 +155,8 @@ class DemoBridge:
         #: address prefix. In memory only -- a demo session writes nothing.
         self._performances: Dict[tuple, dict] = {}
         self._closed = False
+        #: Record reads performed against this fake, as ``(kind, base)``.
+        self.record_reads: List[tuple] = []
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -396,6 +399,48 @@ class DemoBridge:
             for i in range(1, len(PERFORMANCE_BLOCKS) + 1):
                 on_progress(i, len(PERFORMANCE_BLOCKS))
         return out
+
+    def _demo_record_slot(self, base) -> tuple[str, int]:
+        first = base[0]
+        if first == 0x30:
+            return "USER", base[1] + 1
+        if first == 0x40:
+            return "R-USER", (base[1] // 0x10) + 1
+        if first == 0x20:
+            return "P-USER", base[1] + 1
+        if first == 0x1F:
+            return "USER", 1
+        if first == 0x10:
+            return "P-USER", 1
+        return "USER", 1
+
+    def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
+        if kind not in layouts.LAYOUTS:
+            raise ValueError(f"unknown record kind: {kind!r}")
+        self.record_reads.append((kind, tuple(base)))
+        self._tick()
+        layout = layouts.LAYOUTS[kind]
+        out = bytearray()
+        for block_index, block in enumerate(layout.blocks):
+            if lock is not None:
+                with lock:
+                    chunk = self._demo_record_block(kind, base, block, block_index)
+            else:
+                chunk = self._demo_record_block(kind, base, block, block_index)
+            out.extend(chunk)
+        return bytes(out)
+
+    def _demo_record_block(self, kind, base, block, block_index) -> bytes:
+        seed = (
+            base[0] * 7 + base[1] * 13 + base[2] * 3 + base[3] * 5 + block_index * 17
+        ) & 0x7F
+        if block.label.lower() == "common":
+            bank_id, number = self._demo_record_slot(base)
+            name = _demo_name(bank_id, number)
+            head = m.encode_name(name, m.PATCH_NAME_LEN)
+            tail = bytes((seed + i) & 0x7F for i in range(block.size - len(head)))
+            return head + tail
+        return bytes((seed + i) & 0x7F for i in range(block.size))
 
     def write_performance_blocks(
         self, base, blocks, *, on_progress=None, verify=True, timeout=None

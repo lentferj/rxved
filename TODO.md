@@ -180,18 +180,15 @@ patch addresses. What is **not** in it is any address outside the temporary
 areas — no `20 nn` anywhere — so it says nothing about how the editor's
 WRITE stores into user memory. That is item 11.
 
-## 8. Soundset files (`.syx`, `.xvl`) are not read
+## 8. Soundset files (`.syx`, `.xvl`) — partly read
 
-**Status:** open. A feature, not a defect.
+**Status:** partly resolved 2026-12-13. The library now reads raw SysEx
+streams (`.syx`), Standard MIDI Files (`.mid`, `MThd`) and MidiQuest
+containers (`.sqs`, through vinsynlib). See `docs/LIBRARY.md`.
 
-The author has XV-2020 soundsets as both raw SysEx dumps and Roland
-Librarian `.xvl` files. A librarian mode — read a bank out of a file,
-compare it against what is on the machine, browse it without loading it —
-is a natural second phase and needs no hardware to develop against.
-
-`.syx` is presumably a stream of the same DT1 frames `xv/messages.py`
-already decodes, which would make reading one nearly free. `.xvl` is a
-Roland container format and unknown.
+What remains open: Roland XV Librarian `.xvl` and `SVD` containers are still
+not read — their format is unknown and they carry no embedded SysEx
+frames, so there is nothing to reassemble. `.syx`/`.mid`/`.sqs` are done.
 
 ## 9. The per-platform data directory is untested off Linux
 
@@ -245,9 +242,11 @@ reads and writes it along with the send levels and output routing. Every
 readable cause of a silent part is now covered.
 
 
-## 12. The MidiQuest `.sqs` format is unread — shared across the projects
+## 12. The MidiQuest `.sqs` format — read through vinsynlib for the library
 
-**Status:** open, and not specific to this instrument.
+**Status:** partly resolved 2026-12-13. The library reads `.sqs`
+containers through `vinsynlib.sysex` (shared work, not five copies). See
+`docs/LIBRARY.md`.
 
 The owner's instrument folders hold `.sqs` files alongside the `.syx`
 dumps. They are **MidiQuest's** own bank format, not the instrument's: an
@@ -286,3 +285,37 @@ applied to the only other write in the program.
 Not built, and still worth having: nothing on screen shows the mode changing
 under you. The state is re-read after a write, but the result is a status line
 rather than anything visible.
+
+## 14. Single vs split DT1 replies for blocks over 128 bytes
+
+**Status:** open. Blocked on: hardware or a better source.
+
+The owner's files show single DT1 frames for 145- and 193-byte blocks, but
+those files may have been written by other software. Whether the XV-2020
+answers an RQ1 for such a block with one frame or several is not
+established. The library refuses to reassemble split or partial blocks, so
+a split reply would be reported as an issue rather than stored.
+
+## 15. Cross-model `00 10` compatibility
+
+**Status:** open. Blocked on: hardware.
+
+Whether a model-`00 10` dump made on one `00 10` instrument loads unchanged
+on an XV-2020 is not established. The library stores the bytes literally and
+makes no conversion.
+
+## 16. Capture latency
+
+**Status:** open. Blocked on: hardware.
+
+Per-request latency during a capture sweep is unmeasured. The published
+lower bounds are arithmetic (MIDI at 3,125 B/s plus the 12-byte DT1
+overhead), excluding latency. See `docs/LIBRARY.md`.
+
+## 17. Preset capture by selection (gated)
+
+**Status:** open. Blocked on: a design decision and hardware.
+
+Preset and SRX banks have no parameter-map addresses, so reading them means
+selecting each patch and reading the temporary patch area, which plays the
+instrument. Deferred to its own gated wave; not part of this library.

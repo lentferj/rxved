@@ -990,3 +990,137 @@ temporary performance, the temporary patches and rhythms, and nothing else —
 so the script cannot tell us how its WRITE button stores into user memory.
 That remains the open question of §12/TODO 11, and `rxvcli perf-verify` is
 still the way to settle it.
+
+---
+
+## §14 — SysEx library wave (2026-12-13)
+
+This records the evidence and decisions behind the computer-side library of
+native XV-2020 user-memory records (patches, rhythm sets, performances). It
+is a documentation wave only: no hardware was driven by it, and nothing
+here claims a byte was confirmed against a unit.
+
+### 14.1 File-structure evidence (counts and model IDs only)
+
+Inspected in place under the owner's soundset folder; nothing was copied
+and no names are reproduced. Structure only:
+
+- `.mid` (SMF, `MThd`): 31 files. SysEx events only as complete `F0`
+  events, no `F7` continuations; every event payload ends `F7`; 0 checksum
+  failures in 27,204 events.
+  - model `00 10` (XV-2020): 20 files — 9 × 1152 events at `30 …`
+    (128 user patches × 9 blocks); 8 × 368 events at `40 …` (4 rhythm
+    sets × 92 blocks); 3 partial patch dumps (684, 2 × 1143 events).
+  - model `6A` (JV-1080/2080): 10 files — JV patch layout (common plus
+    four tones).
+  - model `00 6B`: 1 file — 9 blocks per patch, but Chorus 84 bytes and
+    Tone 154 bytes: a different layout.
+- `.syx`: 2 files, both model `6A` (JV): 640 frames = 128 × (common + 4
+  tones).
+- `.xvl`: 3 files, magic `XVLibrarianFile0000`, 0 embedded `F0 41`.
+- `.svd`: 10 files, magic `SVD0` at offset 2, chunk tags such as
+  `PATa`/`PRFa`, 0 embedded `F0 41`.
+
+Conclusion: without SMF support the library would import none of the
+owner's XV-format data, so the SMF reader is required rather than
+optional (decision D3, project-local now, upstream later).
+
+### 14.2 Block-size agreement (two independent sources)
+
+Payload sizes measured in every model-`00 10` dump agree with the
+`<structType size>` values in Roland's `XV-2020EditorScript.xml` (base 128).
+That script is the same file `tools/check_editor_map.py` already uses as a
+cross-check, installed under the Wine path noted in §1.
+
+- patch: Common 79 · MFX 145 · Chorus 52 · Reverb 83 · TMT 41 · Tone 1-4
+  137 each → 948 bytes in 9 blocks;
+- rhythm: Common 18 · MFX 145 · Chorus 52 · Reverb 83 · 88 tones from
+  `00 10 00`, stride `00 02 00` (base 128, so tone 57 is `01 00 00`,
+  tone 88 is `01 3E 00`), 193 each → 17,282 bytes in 92 blocks;
+- performance: exactly rxved's existing `xv.params.PERFORMANCE_BLOCKS`:
+  Common 53 · MFX 145 · Chorus 52 · Reverb 83 · MIDI 1-16 12 each ·
+  Part 1-16 49 each → 1,309 bytes in 36 blocks.
+
+The editor script's whole-struct extents match: Patch `27 09`, Rhythm
+`01 3F 41`, Performance `2F 31`. The MFX, Chorus and Reverb sizes match
+the performance table rxved already uses on hardware.
+
+What is not established (and is stated as such in code and docs): whether
+the XV-2020 answers an RQ1 for a 145- or 193-byte block with one DT1
+frame or several (the files show single frames, but they may have been
+written by other software); whether a model-`00 10` dump made on another
+`00 10` instrument loads unchanged on an XV-2020; and per-request latency
+during a capture sweep.
+
+### 14.3 Corrected block-offset shape
+
+Block selectors live in bytes 3-4, not byte 2, because byte 2 is the slot.
+A user address is `<area> <slot> <block-hi> <block-lo>` (how
+`xv.messages.user_patch_address` builds a Common address and how
+`XvBridge.read_performance_blocks` builds every performance block address
+from a two-byte base plus `PERFORMANCE_BLOCKS`' sub-address). So a block
+offset relative to its record base is `(0, 0, hi, lo)`, and the rhythm
+tones' third-byte stride carries into byte 3 past tone 56 (tone 57 is
+`(0, 1, 0, 0)`) without ever reaching the next rhythm slot, whose byte 2
+steps by `0x10`. Putting the block selector in byte 2 instead would make
+block addresses collide across slots — USER slot 2's Tone 3 would share an
+address with slot 4's Tone 2, slot 6's Tone 1 and slot 38's Common — and no
+address lookup could tell them apart.
+
+Performance blocks are derived from `xv.params.PERFORMANCE_BLOCKS`, never
+copied, so the two stay in agreement.
+
+### 14.4 Decisions
+
+- **D1, FX tier: on.** XV records carry MFX, Chorus and Reverb as separate
+  named blocks. `fx_bytes` returns those three blocks (bytes 79-358 for a
+  patch, 18-297 for a rhythm set, 53-332 for a performance); the sound mask
+  is the name bits plus those FX bytes. Resulting tier wording: `full` means
+  sound and FX identical (names ignored); `fx-only` means same sound, FX
+  settings differ. No remap tier (`extra_mask = None`): no ROM-remap
+  concept is known for this unit.
+- **D2, performance kind: in.** Silently readable; its block table is
+  already used on hardware by `perf-backup` and the store backup. No local
+  file evidence, so it receives synthetic tests only.
+- **D3, SMF reader location: project-local** (`xv/smf.py`), upstream later,
+  since this wave authorises no vinsynlib change. Required here because the
+  owner's real XV-format data is almost entirely inside SMF files.
+- **D4, temporary areas: accepted** — `1F 00` (patch) and `10 00`
+  (performance) as slotless records, because single-sound exports commonly
+  target them. The alternative (counting them as "outside record areas") is
+  still defensible.
+- Identity is literal: tone wave numbers and SRX references, and a
+  performance's per-part patch selections, are compared as bytes. Equal
+  records do not imply equal sound on a unit with different boards fitted.
+
+### 14.5 SMF requirement
+
+The owner's real XV-format data is almost entirely inside SMF files (§14.1).
+The reader is bounded and standard-library only: validates `MThd` (length ≥ 6,
+extra header bytes skipped; formats 0, 1, 2 read), walks chunks by declared
+length with bounds checks, skips unknown chunk types, caps variable-length
+quantities at 4 bytes, honours running status, handles SysEx continuation
+and escape events, and stops a track on a malformed event without touching
+earlier tracks. No MIDI timing is interpreted. Upstream candidate for
+`vinsynlib.sysex` later, not this wave.
+
+### 14.6 Synthetic vs. observed in files
+
+- Observed in files: counts, model IDs, magic bytes, chunk tags, frame
+  completeness, checksum pass rate, block sizes, rhythm-tone offsets and
+  stride, editor-script struct sizes and extents, SMF chunk/event grammar.
+- Derived/transcribed: the block tables, area bases, slot stepping, record
+  widths, FX ranges, name position (first 12 bytes), sound-mask layout.
+- Synthetic only: performance records have no local file evidence and are
+  tested with invented bytes; all test fixtures are invented (demo word
+  pool); golden digests are computed from invented bytes.
+- Nothing in this wave was run against a unit, and no byte offset here is
+  claimed as hardware-confirmed. Hardware-touching follow-ups are listed in
+  TODO items 14-17.
+
+### 14.7 Open bench questions
+
+- Single vs split DT1 replies for blocks over 128 bytes (TODO 14).
+- Cross-model `00 10` compatibility (TODO 15).
+- Capture latency (TODO 16).
+- Gated preset capture by selection (TODO 17).

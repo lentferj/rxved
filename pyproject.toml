@@ -428,6 +428,18 @@ warn_return_any = false
 warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
+# New in the sysex-library wave (2026-12-13) and written strict-clean.
+# Keeping them strict here stops the new modules from drifting into the
+# legacy suppressions above.
+module = [
+    "xv.layouts", "xv.records", "xv.codec", "xv.syxdb", "xv.smf",
+    "xv.importer", "xv.capture",
+    "rxved.dbcli", "rxved.syxdblib", "rxved.syxdbui",
+    "rxved.picker", "rxved.library_capture",
+]
+strict = true
+
+[[tool.mypy.overrides]]
 module = ["xv.catalog"]
 disable_error_code = ["no-untyped-def", "no-untyped-call", "var-annotated"]
 disallow_untyped_defs = false

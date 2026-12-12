@@ -228,6 +228,12 @@ rxved is a terminal browser for the Roland XV-2020 that displays the three numbe
   A printed patch list you marked up at the keyboard becomes favourites too:
   see [Reading a marked-up printout into
   favourites](#reading-a-marked-up-printout-into-favourites).
+- **A patch library** (`L` in the browser, `db-*` on the command line) — a
+  computer-side store of the XV-2020's own user-memory records (patches,
+  rhythm sets, performances): import `.syx`/`.mid`/`.sqs` files, capture the
+  three user banks silently, browse, annotate and dedupe. Read-only towards
+  the synth — nothing is sent back, previewed or selected. See
+  [docs/LIBRARY.md](docs/LIBRARY.md).
 - **A CLI** (`rxvcli`) for everything, most of which needs no synth at all.
 - **Multi-mode setup** (`m`) — all 16 Performance Parts editable, with a report on why any channel is silent.
 
@@ -480,6 +486,7 @@ taking it, because two XV-2020s on one chain is worth refusing over.
 | `V` | filter by rating — exactly, or that many and up (stacks on the view and the categories) |
 | `z` / `Z` | undo / undo all — the favourites store, back to its first state |
 | `/` | search names |
+| `L` | open the sysex library on the bank selected in the left pane — import, silent capture, annotate; nothing is sent back to the synth |
 
   ![Search](docs/screenshots/search.png)
 
@@ -524,6 +531,15 @@ rxvcli perf-store --slot 5 --yes  # save the edit buffer to that slot
                                   #   **DESTRUCTIVE** -- backs it up first
 rxvcli perf-restore FILE --slot 5 --yes   # **DESTRUCTIVE**
 rxvcli perf-list                  # backups on disk
+
+rxvcli db-import FILE...          # import .syx / .mid / .sqs records into the library
+rxvcli db-list                    # list library records
+rxvcli db-capture --bank R-USER   # silently read a user bank into the library
+rxvcli db-dedupe                  # report duplicate groups (--discard to clean)
+rxvcli db-fav ID                  # toggle a stored record's favourite mark
+rxvcli db-rate ID 0-5             # rate a stored record
+rxvcli db-tag ID TAGS             # replace a stored record's tags
+rxvcli db-note ID TEXT            # replace a stored record's note
 
 rxvcli fav --add PST-B:29 --tags "bass, trance" --note "for the intro"
 rxvcli fav --tag bass

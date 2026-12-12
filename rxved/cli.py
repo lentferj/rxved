@@ -44,7 +44,7 @@ from xv import banks
 from xv.params import INITIALISING_SOUND_MODES, SOUND_MODES, SOUND_MODES_BY_NAME
 from xv import catalog as cat
 
-from rxved import livenames
+from rxved import dbcli, livenames
 from rxved.favorites import rating_cell
 
 __all__ = ["main", "build_parser"]
@@ -1123,10 +1123,30 @@ _COMMANDS: Dict[str, Callable] = {
     "probe-srx": _cmd_probe_srx,
 }
 
+
+def _db_command(bridge, args) -> int:
+    """One ``db-*`` command: ``dbcli.run`` takes the args first, bridge second."""
+    return dbcli.run(args, bridge)
+
+
+# The db commands are dispatched by rxved.dbcli, but still go through this
+# one table so the parser and the dispatch table cannot disagree.
+_COMMANDS.update(dict.fromkeys((*dbcli.OFFLINE_COMMANDS, "db-capture"), _db_command))
+
 #: Commands that construct no bridge and open no port. `ports` is here too:
 #: it enumerates, which needs the MIDI backend but not the synth, and it is
-#: the first thing a new user runs.
-_OFFLINE = {"ports", "banks", "list", "find", "resolve", "fav", "tags", "perf-list"}
+#: the first thing a new user runs. Every `db-*` command except capture is
+#: here: they only open the computer's library, never the instrument.
+_OFFLINE = {
+    "ports",
+    "banks",
+    "list",
+    "find",
+    "resolve",
+    "fav",
+    "tags",
+    "perf-list",
+} | set(dbcli.OFFLINE_COMMANDS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1220,6 +1240,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("tags", help="tags in use, with counts")
+
+    dbcli.register(sub)
+
     sub.add_parser("status", help="ask the synth who it is")
     sp = sub.add_parser("channels", help="what each MIDI channel currently selects")
     sp.add_argument(
@@ -1374,7 +1397,6 @@ def _build_bridge(args):
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    handler = _COMMANDS[args.command]
 
     # Before any bridge is built: a mistyped channel costs a message rather
     # than a program change sent to a live instrument, and a wrong channel
@@ -1386,12 +1408,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.device_id is not None and not 17 <= args.device_id <= 32:
         sys.exit("error: --device-id is 17-32, as the panel shows it")
 
+    # A db command's own refusals -- a bad selection, a target that is not a
+    # library, a broken favourites file -- all land here, before a port or a
+    # library is opened. Usage errors are exit 2, not a traceback.
+    if args.command.startswith("db-"):
+        try:
+            dbcli.preflight(args)
+        except dbcli.UsageError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return exc.status
+
     if args.command in _OFFLINE:
         try:
-            handler(None, args)
-        except (LookupError, ValueError) as exc:
+            result = _COMMANDS[args.command](None, args)
+        except (LookupError, ValueError, OSError) as exc:
             sys.exit(f"error: {exc}")
-        return 0
+        return int(result or 0)
 
     try:
         bridge = _build_bridge(args)
@@ -1406,12 +1438,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.exit(f"error: {exc}")
 
     try:
-        handler(bridge, args)
+        result = _COMMANDS[args.command](bridge, args)
     except (LookupError, TimeoutError, ValueError, RuntimeError) as exc:
         sys.exit(f"error: {exc}")
     finally:
         bridge.close()
-    return 0
+    return int(result or 0)
 
 
 if __name__ == "__main__":  # pragma: no cover

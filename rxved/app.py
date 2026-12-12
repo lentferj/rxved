@@ -46,12 +46,13 @@ sibling s3ked project states the same rule for the same reason.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import sqlite3
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from rich.text import Text
 
@@ -63,16 +64,23 @@ from textual.widgets import DataTable, Header, Static, Checkbox
 from vinsynlib.cli import add_common_arguments, make_parser, validate_common
 from vinsynlib.build import build_of
 from vinsynlib.spec import flag_help
+from vinsynlib.ui.library import CaptureItem
 from vinsynlib.ui.work import QUIET_BRIDGE_ERRORS
 
 from xv import banks
 from xv import catalog as cat
+from xv import syxdb as libdb
 from xv.params import INITIALISING_SOUND_MODES, SOUND_MODES
 from xv.config import UNSET, load_ui_state, save_ui_state
+from xv.config import settings as _xv_settings
 
+from rxved import favorites as favorites_module
 from rxved import livenames
 from rxved.favorites import rating_cell
+from rxved.library_capture import CaptureProgressScreen
 from rxved.scan import ScanOfferScreen, ScanScreen
+from rxved.syxdblib import SlotNote, StagedCaptureSource
+from rxved.syxdbui import XvLibraryScreen
 
 __all__ = [
     "RxvedApp",
@@ -273,6 +281,7 @@ class RxvedApp(App):
         # the same convention as C for categories and W for the store screen.
         Binding("M", "set_mode", "Sound mode"),
         Binding("i", "device_info", "Device"),
+        Binding("L", "open_library", "Library"),
         Binding("question_mark", "help", "Help"),
         Binding("tab", "switch_pane", "Switch pane"),
         Binding("q", "quit", "Quit"),
@@ -291,6 +300,9 @@ class RxvedApp(App):
         read_banks_at_startup: bool = True,
         demo: bool = False,
         offer_scan: bool = False,
+        library_path: Optional[str] = None,
+        library_store: Any = None,
+        favorites_explicit: bool = True,
     ) -> None:
         super().__init__()
         self.bridge = bridge
@@ -325,6 +337,20 @@ class RxvedApp(App):
         #: fixtures hand over a `Catalog` object with no file behind it. None
         #: means a rebuild's names live only for this session.
         self._catalog_path: Optional[str] = None
+        #: The sysex library: an injected store is borrowed and never
+        #: closed here; one this app opens is owned and closed at exit.
+        self._library_store = library_store
+        self._library_path = library_path
+        self._library_owned = False
+        self._library_shut = False
+        self._library_screen: Optional[XvLibraryScreen] = None
+        self._library_source: Optional[StagedCaptureSource] = None
+        self._library_selection: Optional[Tuple[banks.Slot, ...]] = None
+        #: Whether the favourites store was named explicitly. A demo run
+        #: with only the default store must not copy real annotations.
+        self._favorites_explicit = favorites_explicit
+        self._library_token: Optional[object] = None
+        self._capture_cancels: set = set()
         self.favorites = favorites
         #: Where performance backups are written. Injected rather than
         #: looked up inside the worker so that tests -- which exercise the
@@ -2744,6 +2770,370 @@ class RxvedApp(App):
         ]
         self.push_screen(ReportScreen("Device", "\n".join(rows)))
 
+    # --- the sysex library --------------------------------------------------
+
+    def _ensure_library(self) -> Any:
+        """Open the library once, or return the cached store.
+
+        A demo app with no explicit ``--db`` gets a throwaway store:
+        invented captures must never populate the user's persistent
+        library by accident. An explicit path is intentional even in
+        demo. ``xv.capture`` is imported lazily in the capture paths
+        below for the same reason the bridge is: importing this module
+        must not pull in ``xv.bridge`` (and with it rtmidi) in demo mode.
+        """
+        if self._library_store is not None:
+            return self._library_store
+        path = self._library_path
+        if path is None and self._demo:
+            path = ":memory:"
+        self._library_store = libdb.store(path)
+        self._library_owned = True
+        return self._library_store
+
+    def close_library(self) -> None:
+        """Close the store only when this app opened it; safe to call twice."""
+        if self._library_shut:
+            return
+        if self._library_owned and self._library_store is not None:
+            with contextlib.suppress(Exception):
+                self._library_store.close()
+        self._library_shut = True
+
+    def on_unmount(self) -> None:
+        """Close an owned library on every path out, not only ``main``.
+
+        ``run()``/``run_async()`` in production and ``run_test()`` in a
+        test both dispatch unmount to the app during shutdown, so this
+        is the hook that actually fires either way. ``close_library``
+        is idempotent, so an explicit earlier call costs nothing extra.
+        """
+        self.close_library()
+
+    async def action_quit(self) -> None:
+        """Ask a library sweep to stop before the app exits."""
+        self._cancel_library_captures()
+        await super().action_quit()
+
+    def action_open_library(self) -> None:
+        """Open the shared library screen on the bank selected now."""
+        if self._library_screen is not None:
+            self.notify_status("library already open", refused=True)
+            return
+        if self._busy:
+            self.notify_status("busy", refused=True)
+            return
+        try:
+            bank_id = self._current_bank
+            selection = tuple(banks.slots(bank_id))
+            store = self._ensure_library()
+            count = store.count()
+        except Exception as exc:
+            self.notify_status(f"library: {exc}", refused=True)
+            return
+        source = StagedCaptureSource(bank_id)
+        screen = XvLibraryScreen(
+            store,
+            favorites=favorites_module,
+            capture_source=source,
+            ui_state_settings=_xv_settings,
+            ui_state_path=self._config_path,
+            import_settings=_xv_settings,
+            import_path=self._config_path,
+            bank_id=bank_id,
+        )
+        self._library_source = source
+        self._library_selection = selection
+        self._library_screen = screen
+        self.push_screen(screen, self._library_closed)
+        self.notify_status(f"library: {count} record(s); capture reads {bank_id}")
+
+    def _library_closed(self, _result: Any = None) -> None:
+        self._library_screen = None
+        self._library_source = None
+        self._library_selection = None
+
+    def _snapshot_notes(self) -> Dict[Tuple[str, int], SlotNote]:
+        """Copy the slot annotations now, on the main thread."""
+        if self.favorites is None or (self._demo and not self._favorites_explicit):
+            return {}
+        notes: Dict[Tuple[str, int], SlotNote] = {}
+        for entry in self.favorites.all():
+            notes[(entry.bank_id, entry.number)] = SlotNote(
+                favourite=True,
+                rating=entry.rating,
+                tags=entry.tags,
+                note=entry.note,
+            )
+        for entry in self.favorites.dormant():
+            notes.setdefault(
+                (entry.bank_id, entry.number),
+                SlotNote(
+                    favourite=False,
+                    rating=entry.rating,
+                    tags=entry.tags,
+                    note=entry.note,
+                ),
+            )
+        return notes
+
+    def _say_on(self, screen: Any, message: str, *, refused: bool) -> None:
+        say = getattr(screen, "say", None)
+        if say is None:
+            self.notify_status(message, refused=refused)
+            return
+        with contextlib.suppress(Exception):
+            say(message, refused=refused)
+
+    def request_library_capture(self, screen: XvLibraryScreen) -> None:
+        """Start a silent sweep of the frozen bank in a worker."""
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if not self._library_selection:
+            self._say_on(screen, "no bank was frozen to capture", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        # Imported here, not at module scope, so importing this module
+        # in demo mode does not pull in xv.bridge and rtmidi.
+        from xv import capture
+
+        bank_id = self._library_selection[0].bank_id
+        if bank_id not in capture.CAPTURABLE_BANKS:
+            self._say_on(
+                screen,
+                f"cannot capture {bank_id}: preset and SRX banks have no "
+                f"addresses and reading them would play the instrument",
+                refused=True,
+            )
+            return
+        try:
+            notes = self._snapshot_notes()
+        except Exception as exc:
+            self._say_on(screen, f"cannot read slot annotations: {exc}", refused=True)
+            return
+        # Set on the main thread, not in the worker, for the reason
+        # every other sweep in this app says: a @work(thread=True)
+        # method returns at once and would set the flag on its own
+        # thread, so two quick presses could both pass the check.
+        self._busy = True
+        progress = CaptureProgressScreen(
+            self._library_selection[0].bank.label,
+            len(self._library_selection),
+        )
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._library_token = None
+            self._busy = False
+            raise
+        self.call_after_refresh(
+            self._start_library_capture,
+            screen,
+            self._library_selection,
+            notes,
+            progress,
+            token,
+        )
+
+    def _start_library_capture(
+        self,
+        screen: XvLibraryScreen,
+        selection: Tuple[banks.Slot, ...],
+        notes: Dict[Tuple[str, int], SlotNote],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        if token is not self._library_token:
+            return
+        self._library_capture_worker(screen, selection, notes, progress, token)
+
+    @work(thread=True)
+    def _library_capture_worker(
+        self,
+        screen: XvLibraryScreen,
+        selection: Tuple[banks.Slot, ...],
+        notes: Dict[Tuple[str, int], SlotNote],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        """**MIDI only.** The screen and database wait on the main thread.
+
+        ``xv.capture.capture`` takes ``_bridge_lock`` itself, per block
+        inside ``read_record``, so the lock is handed through rather
+        than held around the whole sweep -- shutdown can step in
+        between blocks within its grace. No SQLite is touched here.
+        Bridge errors (the quiet set plus this instrument's own) are
+        reported through the finisher; a programming error propagates.
+        """
+        from xv import capture
+
+        outcome = None
+        failure: Optional[BaseException] = None
+        try:
+            outcome = capture.capture(
+                self.bridge,
+                selection,
+                cancel=progress.cancel,
+                closing=lambda: self._closing,
+                progress=lambda slot, done, total, fails, unatt: (
+                    self.call_from_thread(
+                        progress.update_progress,
+                        done,
+                        failures=fails,
+                        unattempted=unatt,
+                    )
+                ),
+                lock=self._bridge_lock,
+            )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        if failure is not None:
+            self.call_from_thread(
+                self._library_capture_failed,
+                screen,
+                progress,
+                token,
+                str(failure),
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_library_capture,
+                screen,
+                progress,
+                outcome,
+                notes,
+                token,
+            )
+
+    def _retire_capture(self, progress: CaptureProgressScreen, token: object) -> bool:
+        """Whether this completion still owns the run; release it if so."""
+        if token is not self._library_token:
+            return False
+        self._library_token = None
+        self._capture_cancels.discard(progress.cancel)
+        with contextlib.suppress(Exception):
+            if self.screen is progress:
+                self.pop_screen()
+        return True
+
+    def _library_capture_failed(
+        self,
+        screen: XvLibraryScreen,
+        progress: CaptureProgressScreen,
+        token: object,
+        message: str,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        self._busy = False
+        self._say_on(screen, f"capture failed: {message}", refused=True)
+
+    def _finish_library_capture(
+        self,
+        screen: XvLibraryScreen,
+        progress: CaptureProgressScreen,
+        outcome: Any,
+        notes: Dict[Tuple[str, int], SlotNote],
+        token: object,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        self._busy = False
+        if outcome.cancelled:
+            self._say_on(
+                screen,
+                f"capture cancelled after {outcome.attempted}/"
+                f"{outcome.planned} request(s); nothing stored",
+                refused=True,
+            )
+            return
+        if not outcome.records:
+            self._say_on(
+                screen,
+                f"nothing captured; {len(outcome.failures)} slot(s) failed, "
+                f"{len(outcome.unattempted)} unattempted",
+                refused=True,
+            )
+            return
+        if outcome.failures or outcome.unattempted:
+            text = (
+                f"{len(outcome.records)} captured, "
+                f"{len(outcome.failures)} failed, "
+                f"{len(outcome.unattempted)} unattempted. "
+                f"Import captured valid subset?"
+            )
+            self.push_screen(
+                ConfirmScreen(text),
+                lambda yes: (
+                    self._commit_library_capture(screen, outcome, notes)
+                    if yes
+                    else self._say_on(
+                        screen,
+                        "capture discarded; nothing stored",
+                        refused=True,
+                    )
+                ),
+            )
+            return
+        self._commit_library_capture(screen, outcome, notes)
+
+    def _commit_library_capture(
+        self,
+        screen: XvLibraryScreen,
+        outcome: Any,
+        notes: Dict[Tuple[str, int], SlotNote],
+    ) -> None:
+        if self._library_screen is not screen or self._library_source is None:
+            return
+        items: List[CaptureItem] = []
+        for captured in outcome.records:
+            key = (captured.slot.bank_id, captured.slot.number)
+            note = notes.get(key, SlotNote())
+            name = libdb.CODEC.name(captured.body, captured.slot.kind).rstrip()
+            items.append(
+                CaptureItem(
+                    # The bank-local display number (1-based), like the
+                    # CLI and the file importer store it -- never a wire
+                    # program change or a global index.
+                    slot=captured.slot.number,
+                    name=name,
+                    record=captured.body,
+                    kind=captured.slot.kind,
+                    favourite=note.favourite,
+                    rating=note.rating,
+                    tags=note.tags,
+                    note=note.note,
+                    source_label=captured.slot.bank_id,
+                )
+            )
+        failures: List[Tuple[int, str]] = [
+            (failure.slot.number, str(failure.reason)) for failure in outcome.failures
+        ]
+        failures.extend(
+            (slot.number, "not attempted: the sweep stopped")
+            for slot in outcome.unattempted
+        )
+        busy = screen.refuse_if_busy()
+        if busy is not None:
+            self._say_on(screen, busy, refused=True)
+            return
+        self._library_source.stage(items, failures)
+        screen.capture_staged()
+        # The shared walk has copied the items into its own rows; a
+        # second ``c`` must not re-insert the same sweep.
+        self._library_source.clear()
+
+    def _cancel_library_captures(self) -> None:
+        for cancel in list(self._capture_cancels):
+            cancel.set()
+
     def action_help(self) -> None:
         self.push_screen(ReportScreen("rxved", f"{_build_line()}\n\n{_HELP}"))
 
@@ -2842,6 +3232,10 @@ Keys
   D              discard the catalog and rebuild it from the synth. Asks
                  twice; favourites, ratings, tags and notes are untouched.
   x              probe for a fitted SRX card
+  L              sysex library: import, capture and annotate the bank
+                 selected in the left pane. Import and silent capture
+                 only -- nothing is sent back to the synth, and nothing
+                 is previewed or selected.
   i              device identity     ?  this screen     q  quit
 
 Names in bold were read from the synth. A trailing * means the synth
@@ -2897,6 +3291,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="where performance backups are written "
         "(default: alongside the favourites database)",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        metavar="PATH",
+        help="the sysex library file (default: beside the favourites "
+        "database; a demo with no path uses memory)",
     )
     return parser
 
@@ -2991,6 +3392,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         live_names_path=args.live_names or livenames.default_path(),
         demo=args.demo,
         offer_scan=not args.demo,
+        library_path=args.db,
+        favorites_explicit=(not args.demo or args.favorites is not None),
     )
     # Where `D` writes a rebuilt catalog back. The default when no --catalog
     # was given is the same file `cat.load` read, so a rebuild replaces what
@@ -3000,6 +3403,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         app.run()
     finally:
         _close_when_idle(app, bridge)
+        app.close_library()
         favorites.close()
     return 0
 
@@ -3024,6 +3428,12 @@ def _close_when_idle(app, bridge, grace: float = SHUTDOWN_GRACE) -> None:
     boundedly, because a hung worker must not hold the process open forever.
     """
     lock = getattr(app, "_bridge_lock", None)
+    # Ask a library sweep to stop before waiting on the lock: capture
+    # checks this cancel between blocks, and each block holds the lock
+    # only for its own request, so the grace below is ample.
+    cancel_captures = getattr(app, "_cancel_library_captures", None)
+    if callable(cancel_captures):
+        cancel_captures()
     # Tell a background worker to stop starting new work, before waiting on
     # it -- otherwise quitting during the startup bank read waits for all
     # three banks to finish.

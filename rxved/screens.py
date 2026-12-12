@@ -293,6 +293,7 @@ KEY_HINTS = _view_key(
             # the favourites store, so it carries the same two keys as its own.
             "z undo",
             "Z undo all",
+            "L library",
         )
     )
 )
@@ -302,14 +303,17 @@ class KeyHints(_LibraryKeyHints):
     """rxved's legend: the library's widget, with room for the whole list.
 
     The library caps at two lines, which fits a short legend and hid most
-    of this one's -- 26 blocks wrap to five lines at eighty columns, so
-    five is the cap. A narrower terminal still truncates with the pointer,
-    and the help screen lists every key, so nothing is discoverable only
-    from the source. Re-measure if hints are added: the cap is the line
-    count of ``wrap_blocks(KEY_HINTS, 78)``.
+    of this one's -- 27 blocks wrap to six lines at eighty columns, so
+    six is the cap. (At a wrapped width of 78 the same blocks take five
+    lines; the widget's content width in an eighty-column terminal is
+    76 once the scrollbar gutter and its own padding are taken, and at
+    76 the twenty-seventh block spills a sixth line.) A narrower
+    terminal still truncates with the pointer, and the help screen lists
+    every key, so nothing is discoverable only from the source.
+    Re-measure if hints are added.
     """
 
-    MAX_LINES = 5
+    MAX_LINES = 6
 
 
 #: What the right-hand pane is showing. Cycled by `v`.

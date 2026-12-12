@@ -121,7 +121,21 @@ class TestWorkersStayOffTheStore:
         app = next(
             n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "RxvedApp"
         )
+        # The library store and its staged capture source are SQLite and
+        # main-thread state, exactly like the favourites store: a worker
+        # that so much as reads a count from either is off the main
+        # thread with a connection it does not own. The capture worker
+        # receives its frozen selection and notes as arguments instead.
+        forbidden = (
+            "favorites",
+            "catalog",
+            "_library_store",
+            "_library_source",
+            "_library_selection",
+            "_library_screen",
+        )
         offenders = []
+        capture_workers = []
         for fn in app.body:
             if not isinstance(fn, ast.FunctionDef):
                 continue
@@ -131,15 +145,32 @@ class TestWorkersStayOffTheStore:
                 for d in fn.decorator_list
             ):
                 continue
+            if "capture" in fn.name:
+                capture_workers.append(fn.name)
             for node in ast.walk(fn):
+                # ``self.favorites.all()`` and a bare ``self.favorites``
+                # handed to ``call_from_thread`` are the same reach, so
+                # both spellings are checked: an attribute chain rooted
+                # at ``self`` whose first step is forbidden.
                 if (
                     isinstance(node, ast.Attribute)
                     and isinstance(node.value, ast.Attribute)
                     and isinstance(node.value.value, ast.Name)
                     and node.value.value.id == "self"
-                    and node.value.attr in ("favorites", "catalog")
+                    and node.value.attr in forbidden
                 ):
                     offenders.append(f"{fn.name}: self.{node.value.attr}.{node.attr}")
+                elif (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                    and node.attr in forbidden
+                ):
+                    offenders.append(f"{fn.name}: self.{node.attr}")
+        assert capture_workers, (
+            "the guard found no capture worker in RxvedApp -- a guard "
+            "that matches nothing must fail, not pass"
+        )
         assert not offenders, (
             "workers must do MIDI only and hand off with call_from_thread: "
             + ", ".join(offenders)

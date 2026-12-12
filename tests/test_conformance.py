@@ -43,6 +43,7 @@ EXTRA_HINTS = (
     "V rating filter",
     "z undo",
     "Z undo all",
+    "L library",
 )
 
 

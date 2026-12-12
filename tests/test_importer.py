@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: Copyright (C) 2026  rxved contributors
+#
+# This file is part of rxved.
+#
+# rxved is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 2 of the License, or (at your option) any later
+# version.
+#
+# rxved is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+# FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+# details.
+
+"""The importer's dispatch, spans and diagnostics, on invented files.
+
+Every fixture is built here or by ``rxved_fixtures`` from the formats' own
+rules; nothing is copied from a real dump. The SMF and IFF writers are local
+and standard-library only, so this file does not depend on another test
+module's helpers.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from rxved_fixtures import block_for, dt1_frame, frames_for_record, record_for
+from vinsynlib import sysex
+from xv import messages as m
+from xv.importer import read_import
+
+
+# --- a small standard-library SMF writer ------------------------------------
+
+
+def vlq(value: int) -> bytes:
+    """Encode ``value`` as a MIDI variable-length quantity."""
+    out = bytearray((value & 0x7F,))
+    value >>= 7
+    while value:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    return bytes(reversed(out))
+
+
+def event(delta: int, payload: bytes) -> bytes:
+    """A delta time followed by raw event bytes."""
+    return vlq(delta) + payload
+
+
+def sysex_event(payload: bytes, delta: int = 0) -> bytes:
+    """An ``F0 len payload`` event."""
+    return event(delta, b"\xf0" + vlq(len(payload)) + payload)
+
+
+def escape_event(payload: bytes, delta: int = 0) -> bytes:
+    """An ``F7 len payload`` escape event: raw bytes, not a SysEx message."""
+    return event(delta, b"\xf7" + vlq(len(payload)) + payload)
+
+
+def meta_event(meta_type: int, payload: bytes = b"", delta: int = 0) -> bytes:
+    """A meta event."""
+    return event(delta, bytes((0xFF, meta_type)) + vlq(len(payload)) + payload)
+
+
+END_OF_TRACK = meta_event(0x2F)
+
+
+def track(*events: bytes) -> bytes:
+    """An ``MTrk`` chunk around already-encoded events."""
+    body = b"".join(events)
+    return b"MTrk" + len(body).to_bytes(4, "big") + body
+
+
+def smf(*tracks: bytes, midi_format: int = 0) -> bytes:
+    """An ``MThd`` header around tracks."""
+    header = (
+        midi_format.to_bytes(2, "big")
+        + len(tracks).to_bytes(2, "big")
+        + (96).to_bytes(2, "big")
+    )
+    return b"MThd" + len(header).to_bytes(4, "big") + header + b"".join(tracks)
+
+
+def frame_event(frame: bytes) -> bytes:
+    """One complete ``F0 ... F7`` frame as an SMF SysEx event."""
+    return sysex_event(frame[1:])
+
+
+def smf_of_frames(frames: list[bytes]) -> bytes:
+    """One track carrying every frame, then end of track."""
+    return smf(track(*(frame_event(frame) for frame in frames), END_OF_TRACK))
+
+
+# --- a small IFF .sqs writer ------------------------------------------------
+
+
+def body_chunk(payload: bytes) -> bytes:
+    """One ``BODY`` chunk, padded to an even length the IFF way."""
+    padding = b"\x00" if len(payload) & 1 else b""
+    return b"BODY" + len(payload).to_bytes(4, "big") + payload + padding
+
+
+def form(*bodies: bytes, type_word: bytes = b"BANK") -> bytes:
+    """One ``FORM`` chunk carrying ``BODY`` chunks under ``type_word``."""
+    content = b"".join(body_chunk(body) for body in bodies)
+    return (
+        b"FORM"
+        + (len(type_word) + len(content)).to_bytes(4, "big")
+        + type_word
+        + content
+    )
+
+
+def sqs(*forms: bytes, type_word: bytes = b"SQS ") -> bytes:
+    """A ``LIST`` container around already-built ``FORM`` chunks."""
+    content = type_word + b"".join(forms)
+    return b"LIST" + len(content).to_bytes(4, "big") + content
+
+
+# --- file helpers ----------------------------------------------------------
+
+
+def write(tmp_path: Path, name: str, data: bytes) -> str:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return str(path)
+
+
+def imported(tmp_path: Path, name: str, data: bytes):
+    return read_import(write(tmp_path, name, data))
+
+
+def categories(source) -> list[str]:
+    return [issue.category for issue in source.issues]
+
+
+def patch_frames(numbers) -> list[bytes]:
+    frames: list[bytes] = []
+    for number in numbers:
+        frames.extend(
+            frames_for_record("patch", m.user_patch_address(number), seed=number)
+        )
+    return frames
+
+
+# --- SMF -------------------------------------------------------------------
+
+
+class TestSmf:
+    def test_128_patches_in_order(self, tmp_path):
+        source = imported(
+            tmp_path, "invented.mid", smf_of_frames(patch_frames(range(1, 129)))
+        )
+        assert source.format == "mid"
+        assert [record.slot for record in source.records] == list(range(1, 129))
+        assert [record.kind for record in source.records] == ["patch"] * 128
+        assert [record.area_label for record in source.records] == ["USER"] * 128
+        assert [record.body for record in source.records] == [
+            record_for("patch", seed=number) for number in range(1, 129)
+        ]
+        assert [record.segment for record in source.records] == ["track 1"] * 128
+        # Nine events per record: the second Common is event ten.
+        assert [record.first_frame_ordinal for record in source.records[:2]] == [
+            1,
+            10,
+        ]
+        assert all(record.device_byte == 0x10 for record in source.records)
+        assert source.issues == ()
+        assert (source.foreign, source.other_roland, source.other_xv) == (0, 0, 0)
+        assert source.escapes == 0
+
+    def test_escape_is_counted(self, tmp_path):
+        frames = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        body = [
+            escape_event(b"\x01\x02\x03"),
+            *(frame_event(frame) for frame in frames),
+            END_OF_TRACK,
+        ]
+        source = imported(tmp_path, "invented.mid", smf(track(*body)))
+        assert len(source.records) == 1
+        assert source.escapes == 1
+        assert source.issues == ()
+
+
+# --- raw streams -----------------------------------------------------------
+
+
+class TestRaw:
+    def test_same_frames_as_raw_give_identical_bodies(self, tmp_path):
+        frames = patch_frames(range(1, 129))
+        mid = imported(tmp_path, "invented.mid", smf_of_frames(frames))
+        raw = imported(tmp_path, "invented.syx", b"".join(frames))
+        assert raw.format == "syx"
+        assert [record.body for record in raw.records] == [
+            record.body for record in mid.records
+        ]
+        assert [record.slot for record in raw.records] == [
+            record.slot for record in mid.records
+        ]
+        assert raw.issues == ()
+
+    def test_repeated_slot_gives_two_records(self, tmp_path):
+        base = m.user_patch_address(3)
+        frames = frames_for_record("patch", base, seed=1) + frames_for_record(
+            "patch", base, seed=2
+        )
+        source = imported(tmp_path, "invented.syx", b"".join(frames))
+        assert [record.slot for record in source.records] == [3, 3]
+        assert [record.body for record in source.records] == [
+            record_for("patch", seed=1),
+            record_for("patch", seed=2),
+        ]
+        assert source.issues == ()
+
+    def test_interleaved_records_assemble(self, tmp_path):
+        first = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        second = frames_for_record("patch", m.user_patch_address(2), seed=2)
+        frames = [frame for pair in zip(first, second, strict=True) for frame in pair]
+        source = imported(tmp_path, "invented.mid", smf_of_frames(frames))
+        assert [record.slot for record in source.records] == [1, 2]
+        assert [record.body for record in source.records] == [
+            record_for("patch", seed=1),
+            record_for("patch", seed=2),
+        ]
+
+    def test_junk_before_and_between_frames_is_reported(self, tmp_path):
+        first = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        second = frames_for_record("patch", m.user_patch_address(2), seed=2)
+        # A raw stream must start with F0, so the "junk before" is a dangling
+        # header: it is dropped when the next F0 arrives, and counted.
+        data = b"\xf0\x01\x02" + b"".join(first) + b"\x03\x04\x05" + b"".join(second)
+        source = imported(tmp_path, "invented.syx", data)
+        assert [record.slot for record in source.records] == [1, 2]
+        assert categories(source) == ["skipped"]
+        assert source.issues[0].location == "stream"
+        assert "6 bytes" in source.issues[0].detail
+
+
+# --- assembly issues -------------------------------------------------------
+
+
+class TestIssues:
+    def test_missing_tone(self, tmp_path):
+        bad = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        bad = bad[:7] + bad[8:]  # Tone3 is block index 7.
+        good = frames_for_record("patch", m.user_patch_address(2), seed=2)
+        source = imported(tmp_path, "invented.syx", b"".join(bad + good))
+        assert [record.slot for record in source.records] == [2]
+        assert categories(source) == ["incomplete"]
+        assert "Tone3" in source.issues[0].detail
+
+    def test_duplicate_block(self, tmp_path):
+        first = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        second = frames_for_record("patch", m.user_patch_address(1), seed=2)
+        good = frames_for_record("patch", m.user_patch_address(2), seed=3)
+        frames = [first[0], *second, *good]
+        source = imported(tmp_path, "invented.syx", b"".join(frames))
+        assert [record.slot for record in source.records] == [1, 2]
+        assert categories(source) == ["incomplete"]
+        assert "duplicate" in source.issues[0].detail
+
+    def test_off_boundary_block_address(self, tmp_path):
+        stray = dt1_frame((0x30, 0, 1, 0), bytes(10))
+        good = frames_for_record("patch", m.user_patch_address(1), seed=3)
+        source = imported(tmp_path, "invented.syx", stray + b"".join(good))
+        assert len(source.records) == 1
+        assert categories(source) == ["block"]
+        assert "not a block start" in source.issues[0].detail
+
+    def test_wrong_block_size(self, tmp_path):
+        stray = dt1_frame((0x30, 0, 0, 0), bytes(10))
+        good = frames_for_record("patch", m.user_patch_address(1), seed=4)
+        source = imported(tmp_path, "invented.syx", stray + b"".join(good))
+        assert len(source.records) == 1
+        assert categories(source) == ["block"]
+        assert "expected 79" in source.issues[0].detail
+
+    def test_bad_checksum(self, tmp_path):
+        frame = bytearray(dt1_frame((0x30, 0, 0, 0), bytes(79)))
+        frame[-2] ^= 1
+        good = frames_for_record("patch", m.user_patch_address(1), seed=5)
+        source = imported(tmp_path, "invented.syx", bytes(frame) + b"".join(good))
+        assert len(source.records) == 1
+        assert categories(source) == ["checksum"]
+
+    def test_mixed_device_bytes(self, tmp_path):
+        base = m.user_patch_address(1)
+        miscoloured = dt1_frame(base, block_for("patch", "Common", seed=1), device=0x11)
+        good = frames_for_record("patch", base, seed=1)
+        later = frames_for_record("patch", m.user_patch_address(2), seed=2)
+        source = imported(
+            tmp_path, "invented.syx", miscoloured + b"".join(good + later)
+        )
+        assert [record.slot for record in source.records] == [1, 2]
+        assert categories(source) == ["incomplete"]
+        assert "device" in source.issues[0].detail
+
+
+# --- unsupported models and containers --------------------------------------
+
+
+class TestUnsupportedModels:
+    @pytest.mark.parametrize(
+        ("model", "named"),
+        [((0x00, 0x6A), "00 6A"), ((0x00, 0x6B), "00 6B")],
+    )
+    def test_model_is_named_and_no_record_is_made(self, tmp_path, model, named):
+        frame = dt1_frame((0x30, 0, 0, 0), bytes(4), model=model)
+        source = imported(tmp_path, "invented.syx", frame)
+        assert source.records == ()
+        assert categories(source) == ["unsupported"]
+        assert named in source.issues[0].detail
+        assert source.other_roland == 1
+
+
+class TestContainers:
+    def test_xvl_is_refused_by_name(self, tmp_path):
+        path = write(tmp_path, "invented.xvl", b"XVLibrarianFile0000" + bytes(8))
+        with pytest.raises(
+            ValueError, match=r"Roland XV Librarian \(\.xvl\) is not read"
+        ):
+            read_import(path)
+
+    def test_svd_is_refused_by_name(self, tmp_path):
+        path = write(tmp_path, "invented.svd", b"\x00\x00SVD0" + bytes(8))
+        with pytest.raises(ValueError, match="Roland SVD is not read"):
+            read_import(path)
+
+    def test_unknown_container_names_its_start(self, tmp_path):
+        path = write(tmp_path, "invented.bin", b"RIFF" + bytes(4))
+        with pytest.raises(ValueError, match="unknown container"):
+            read_import(path)
+
+
+# --- .sqs containers -------------------------------------------------------
+
+
+class TestSqs:
+    def test_banked_container_imports_with_form_labels(self, tmp_path):
+        first = b"".join(frames_for_record("patch", m.user_patch_address(1), seed=1))
+        second = b"".join(frames_for_record("patch", m.user_patch_address(2), seed=2))
+        source = imported(tmp_path, "invented.sqs", sqs(form(first), form(second)))
+        assert source.format == "sqs"
+        assert [record.slot for record in source.records] == [1, 2]
+        assert [record.segment for record in source.records] == ["FORM 1", "FORM 2"]
+        # Frame ordinals restart in each bank.
+        assert [record.first_frame_ordinal for record in source.records] == [1, 1]
+        assert source.issues == ()
+
+    def test_record_completes_across_banks(self, tmp_path):
+        frames = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        data = sqs(form(b"".join(frames[:4])), form(b"".join(frames[4:])))
+        source = imported(tmp_path, "invented.sqs", data)
+        assert len(source.records) == 1
+        assert source.records[0].segment == "FORM 1"
+        assert source.records[0].first_frame_ordinal == 1
+        assert source.issues == ()
+
+    def test_all_native_banked_body_raises(self, tmp_path):
+        path = write(tmp_path, "invented.sqs", sqs(form(b"\x80\x01\x02\x03")))
+        with pytest.raises(sysex.SqsUnsupported):
+            read_import(path)
+
+    def test_listed_frameless_container_reads_as_empty(self, tmp_path):
+        # No BANK type word -> the listed dialect; no F0 anywhere -> no
+        # frames, and the listed dialect has no native-body refusal.
+        data = sqs(form(b"invented-body", type_word=b"    "))
+        source = imported(tmp_path, "invented.sqs", data)
+        assert source.format == "sqs"
+        assert source.records == ()
+        assert source.native_bodies == 0
+        assert categories(source) == ["empty"]
+
+
+# --- the input is only ever read -------------------------------------------
+
+
+class TestInputUntouched:
+    def test_file_bytes_are_unchanged(self, tmp_path):
+        frames = frames_for_record("patch", m.user_patch_address(1), seed=3)
+        cases = (
+            ("invented.mid", smf_of_frames(frames)),
+            ("invented.syx", b"".join(frames)),
+            ("invented.sqs", sqs(form(b"".join(frames)))),
+        )
+        for name, data in cases:
+            path = write(tmp_path, name, data)
+            read_import(path)
+            assert Path(path).read_bytes() == data

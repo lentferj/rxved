@@ -100,6 +100,7 @@ __all__ = [
     "dt1",
     "identity_request",
     "DataSet",
+    "XvChecksumError",
     "parse_dt1",
     "IdentityReply",
     "parse_identity_reply",
@@ -405,6 +406,17 @@ def identity_request(device: int = BROADCAST_DEVICE) -> bytes:
 # --- decoding ---------------------------------------------------------------
 
 
+class XvChecksumError(ValueError):
+    """A DT1 frame that is ours in every respect except its checksum.
+
+    A subclass of :class:`ValueError` so existing callers that catch the
+    bare error keep working, while a caller that needs to tell corruption
+    on its own conversation from a merely malformed or foreign message --
+    capture, which fails one slot on a bad checksum and carries on --
+    can catch exactly this.
+    """
+
+
 @dataclass(frozen=True)
 class DataSet:
     """A decoded DT1 reply."""
@@ -444,7 +456,7 @@ def parse_dt1(frame: Sequence[int]) -> Optional[DataSet]:
         return None
     expected = checksum(body)
     if data[-2] != expected:
-        raise ValueError(
+        raise XvChecksumError(
             f"DT1 checksum mismatch: frame carries {data[-2]:#04x}, "
             f"the address and data sum to {expected:#04x}"
         )

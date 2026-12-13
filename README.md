@@ -534,6 +534,7 @@ rxvcli perf-restore FILE --slot 5 --yes   # **DESTRUCTIVE**
 rxvcli perf-list                  # backups on disk
 
 rxvcli db-import FILE...          # import .syx / .mid / .sqs records into the library
+rxvcli db-jv-import FILE... --yes # convert JV-1080 patches through a connected XV-2020 into the library
 rxvcli db-list                    # list library records
 rxvcli db-capture --bank R-USER   # silently read a user bank into the library
 rxvcli db-capture --bank USER --gap 0.1   # ...slower, for a unit that

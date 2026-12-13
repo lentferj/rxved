@@ -38,6 +38,20 @@ xv/records.py (the JV-1080 model ID)
     "JV-1080 Owner's Manual", Roland Corporation, 1994.
     Roland Exclusive messages, p. 149; parameter address map, p. 150.
 
+rxved/syxdbui.py (import-run reporting)
+  Follows emorphed's emorphed/syxdbui.py (emorphed contributors),
+  GPL-2.0-or-later.
+
+xv/jv.py
+  The JV-1080 address map, block sizes, model ID and checksum example are
+  transcribed as data from Roland's own documentation:
+
+    "JV-1080 Owner's Manual", Roland Corporation, 1994, pp. 149-153.
+
+  The JV-2080-compatible Common size is also corroborated by tgoelles'
+  JV-2080 parameter map, https://github.com/tgoelles/jv2080-max-for-live
+  (device/jv2080_params.js); see docs/RESOLUTION_NOTES.md §20.
+
 xv/banks.py
   The Bank Select MSB / LSB / Program Change map for the internal banks is
   transcribed from the same manual (pp. 40-41 and p. 136).

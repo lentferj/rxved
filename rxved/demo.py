@@ -162,6 +162,11 @@ class DemoBridge:
         #: back what it wrote, exactly as the unit would.
         self.record_writes: List[tuple] = []
         self._records: Dict[tuple, bytes] = {}
+        #: JV patches converted by this fake, in order.
+        self.jv_conversions: list = []
+        #: Test hook: conversion-call number (1-based) -> exception to raise.
+        self.jv_fail_at: dict[int, BaseException] = {}
+        self._jv_conversion_calls: int = 0
         #: Notes a preview auditioned, as ``(channel, phrase)``.
         self.notes_played: List[tuple] = []
 
@@ -469,6 +474,38 @@ class DemoBridge:
         self.record_writes.append(("patch", m.temporary_patch_address()))
         self._tick()
         return []
+
+    def convert_jv_patch(self, patch, *, timeout=None, lock=None) -> bytes:
+        """Fake a JV-1080-to-XV conversion into the edit buffer.
+
+        No wire and no conversion happen here: the body is invented
+        apart from the JV patch's name, so demo results are never real
+        converted sounds. The invented body is stored as the temporary
+        patch, so a snapshot/convert/restore cycle round-trips.
+        """
+        from xv.records import validate_record
+
+        self._jv_conversion_calls += 1
+        if self._jv_conversion_calls in self.jv_fail_at:
+            raise self.jv_fail_at[self._jv_conversion_calls]
+        base = m.temporary_patch_address()
+        out = bytearray()
+        for block_index, block in enumerate(layouts.LAYOUTS["patch"].blocks):
+            out.extend(self._demo_record_block("patch", base, block, block_index))
+        out[: m.PATCH_NAME_LEN] = bytes(patch.name_bytes)
+        body = validate_record(bytes(out), "patch")
+        if lock is not None:
+            with lock:
+                self._records[("patch", base)] = body
+                self.record_writes.append(("patch", base))
+                self.jv_conversions.append(patch)
+                self._tick()
+        else:
+            self._records[("patch", base)] = body
+            self.record_writes.append(("patch", base))
+            self.jv_conversions.append(patch)
+            self._tick()
+        return body
 
     def audition(self, *, channel=0, notes=None, velocity=None):
         """Record the notes a preview would sound; the fake has no wire."""

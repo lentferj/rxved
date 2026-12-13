@@ -16,8 +16,8 @@ backup of all three user banks to its own file. A pre-listen loads the
 nothing else.
 
 See `docs/RESOLUTION_NOTES.md` §14 for the evidence and decisions behind
-the record layouts, and `TODO.md` items 8, 12 and 14-17 for what is still
-open.
+the record layouts, §§19-20 for JV-1080 conversion, and `TODO.md` items
+8, 12, 14-17 and 20 for what is still open.
 
 ## What it is, and what it is not
 
@@ -26,10 +26,15 @@ The library holds native XV-2020 user-memory records. You can:
 - import soundset files (`.syx`, `.mid`, `.sqs`, `.xvl`); a file this build
   cannot read is refused by name and the rest of the batch is still
   imported, with exit code 1;
+- convert JV-1080 patches through a connected XV-2020 into the library
+  (see "Converting JV-1080 patches through the unit" below); JV
+  performances and rhythm sets are not converted;
 - capture the `USER`, `R-USER` and `P-USER` banks silently, with
   `db-capture --gap SECONDS` for a unit that stalls at the default
   20 ms pace;
 - browse, search and annotate records;
+- review a scrollable report after each TUI import or capture, including
+  the names and reasons for skipped duplicates;
 - find duplicate groups, then merge or erase them;
 - pre-listen a stored patch: `w` arms, `l` loads it into the temporary
   patch area (the edit buffer), every block is read back, and `p` plays a
@@ -39,10 +44,14 @@ The library holds native XV-2020 user-memory records. You can:
 
 It is **not** a hardware librarian. No sound is selected by the library,
 and the TUI has no send path: `i` and `a` stay refused on the library
-screen. A pre-listen is the one device write the TUI offers, and it is
-bounded: the edit buffer, gated by `w`, verified block by block, and
-replaced again by the next preview or power cycle. `db-restore` is the one device
-write this wave adds, and it is fenced the way `perf-store` is: a full
+screen. A pre-listen and a JV-1080 conversion are the device writes the
+TUI offers, and both are bounded to temporary areas: a pre-listen writes
+the edit buffer, gated by `w`, verified block by block, and replaced
+again by the next preview or power cycle; a conversion goes through the
+JV temporary patch area and restores the edit buffer afterwards (see
+"Converting JV-1080 patches through the unit" below). `db-restore` is
+the one device write this wave adds, and it is fenced the way
+`perf-store` is: a full
 user-bank backup is written and read back first (an incomplete backup is
 a refusal, not a warning), the destination is named with the contents it
 is about to lose, `--yes` is required, and every block is read back and
@@ -53,11 +62,11 @@ the fence auditable.
 Excluded from this wave: auto-preview on cursor moves (it would have to
 send from the main thread), auditioning a rhythm set or a performance (no
 temporary area exists for either), restoring the edit buffer a preview
-replaced, sending from the TUI; restoring a performance from the
-library; any write to the temporary
-areas as a form of storage; preset and SRX "capture"; the Roland `SVD`
-container; `.xvl` libraries of anything but patches; JV-1080-format data
-(model `6A`) and other model IDs such as `00 6B`; splitting or reassembling one block
+replaced, sending a selected sound from the TUI; restoring a performance
+from the library; any write to the temporary areas as a form of storage;
+preset and SRX "capture"; the Roland `SVD` container; `.xvl` libraries of
+anything but patches; JV-1080 performances and rhythm sets, and other
+model IDs such as `00 6B`; splitting or reassembling one block
 across several DT1 frames; export, bank building and dependency
 relocation; a new SQLite schema.
 
@@ -145,14 +154,77 @@ Refused by name, before any database is opened:
   works for SVD files it accepts.
 
 Data of **another Roland model** is refused as one named issue per model,
-never one per frame: "640 frame(s) of Roland model 6A, the JV-1080's model
-ID (JV-1080 Owner's Manual p. 149), not the XV-2020's 00 10". A Roland model
-ID is any leading `00` bytes plus one more, so the JV-1080's is the single
-byte `6A` and the XV-2020's the two bytes `00 10`; the byte after is the
-command. When a refused file has an `.xvl` beside it, the report names it as
-a suggestion (that the two hold the same sounds is not checked). There is no
-conversion. Split or partial blocks are never reassembled:
-an off-boundary offset or a wrong-sized block is a named issue.
+never one per frame. A Roland model ID is any leading `00` bytes plus one
+more, so the JV-1080's is the single byte `6A` (JV-1080 Owner's Manual
+p. 149) and the XV-2020's the two bytes `00 10`; the byte after is the
+command. When a refused file has an `.xvl` beside it, the report names it
+as a suggestion (that the two hold the same sounds is not checked). A
+JV-1080 file imports nothing offline either, but its report says how many
+patches it holds that are convertible through a connected unit and how
+many performances and rhythm sets are not convertible — see "Converting
+JV-1080 patches through the unit" below. Split or partial blocks are
+never reassembled: an off-boundary offset or a wrong-sized block is a
+named issue.
+
+## Converting JV-1080 patches through the unit
+
+A JV-1080 `.syx` or `.mid` file holds JV-format data (Roland model
+`6A`). `db-import` stays offline and never opens a port, so it imports
+nothing from such a file. Its report instead says how many JV-1080
+patches the file holds and that they are convertible through a
+connected unit, plus how many performances and rhythm sets it holds
+that are not convertible.
+
+Only patches are converted; JV performances and rhythm sets are not,
+and are named in the report. The conversion is done by the connected
+XV-2020 itself:
+
+```sh
+rxvcli db-jv-import FILE... --yes [--gap SECONDS] [--db PATH] [duplicate-policy flags as db-import]
+```
+
+`db-jv-import` needs a connected unit, or `--demo`, which fakes the
+conversion with invented bytes and opens no port. Without `--yes` it
+reads the files, prints what would be sent — the number of patches and
+a rough duration — and exits 2 having sent nothing.
+
+How a patch is converted:
+
+1. The edit buffer (the temporary patch) is read and kept first.
+2. Each JV patch's five frames are sent to the JV-1080 temporary patch
+   area (`03 00 xx 00`) — never to the JV user area (`11 nn`), which on
+   this unit would overwrite stored user memory. The unit converts it.
+3. rxved reads the converted XV patch back, checks that its name
+   matches, and stores it in the library with source `jv`, the JV slot
+   number and the label `JV USER` (or `JV TEMP`).
+4. At the end the saved edit buffer is written back and verified. A
+   failed restore is reported as a warning; unsaved edits in the edit
+   buffer are lost only if that restore fails.
+
+Pace matters. Messages go out at a default 0.1 s between them
+(`--gap`), the only pace proven on the maintainer's unit; faster pacing
+has wedged the unit until a power cycle. Allow about 2 s per patch —
+roughly 4-5 minutes for 128 patches.
+
+A timeout stops the run: the unit is not pushed further, and patches
+already converted are still stored. Exit code is 1 for a partial run
+or a failed restore, 0 when the run is complete, 2 for a usage error,
+and 130 on Ctrl-C (the buffer restore still runs).
+
+A patch whose tones use a non-INT wave group (a PCM card or an
+expansion board) is still converted, but gets a note in the library:
+it may sound different on an XV-2020 without that waveform.
+
+In the TUI, `I` on a JV file offers the conversion only when a unit is
+connected and the write gate (`w`) is armed. A confirmation says how
+many patches there are and roughly how long they will take; the capture
+progress window shows progress, and Esc/`q` cancels after the patch in
+flight — the buffer is restored either way. Converted patches are
+staged like an import and go through the same duplicate handling.
+Without a unit, the screen explains instead and, if an `.xvl` sits
+beside the file, suggests importing that instead.
+
+Hardware batch validation is still open (TODO 20).
 
 ## Command line
 
@@ -163,6 +235,7 @@ a bridge, even with `--scan`.
 | Command | Notes |
 |---|---|
 | `db-import FILE...` | `--kind`, `--dry-run`, policy flags |
+| `db-jv-import FILE...` | `--yes`, `--gap SECONDS`, `--db PATH`, policy flags; needs a connected unit or `--demo` (see above) |
 | `db-list` | `--kind`, `--order`, `--inactive`, selection flags |
 | `db-fav` / `db-rate` / `db-tag` / `db-note ID` | needs an existing library; no creation |
 | `db-dedupe` | `--report` (default) or `--discard` (local and permanent) |
@@ -172,7 +245,8 @@ Exit codes:
 
 - `0`: clean;
 - `1`: any rejected frame or record, any rolled-back file, a failed dedupe
-  discard, or a partial/cancelled capture;
+  discard, a partial/cancelled capture, or a partial JV conversion or a
+  failed JV edit-buffer restore;
 - `2`: usage error or preflight refusal before MIDI or library access;
 - `130`: interrupt.
 
@@ -217,7 +291,9 @@ The screen shows its own key legend along the bottom, so the keys need not be
 remembered. It lists only keys that do something here, and a test checks every
 entry against the real bindings:
 
-- `I`: file picker (`.syx`, `.mid`, `.sqs`, `.xvl` first);
+- `I`: file picker (`.syx`, `.mid`, `.sqs`, `.xvl` first; on a JV-1080
+  file, offers conversion when a unit is connected and `w` is armed —
+  see "Converting JV-1080 patches through the unit" above);
 - `c`: capture; `D`: dedupe; `E`: erase;
 - `w` arms previews, `l` loads the highlighted patch into the edit buffer,
   `p` auditions it (see "Pre-listen" in `docs/RESOLUTION_NOTES.md` §17);

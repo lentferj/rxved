@@ -435,21 +435,18 @@ Open, in order:
 
 ## 20. Importing JV-1080 patches through the unit
 
-**Status:** the unit converts (RESOLUTION_NOTES §19, one patch, verified);
-nothing in rxved uses it yet.
+**Status:** JV-1080 and JV-2080-compatible parsing and conversion (see
+`docs/RESOLUTION_NOTES.md` §20). Full Headwall CLI validation remains open.
 
-`tools/jv_probe.py` proved the path by hand. Turning it into an import means,
-per JV patch: re-address its five frames to `03 00 xx 00`, send them paced,
-read `1F 00 00 00` back, store the 948 bytes with JV provenance, and restore
-the edit buffer at the end. It writes only the edit buffer, but it **does
-replace unsaved edits and plays no part in the fence**, so it needs the same
-gate as a preview. Open questions, in order:
+Open, in order:
 
-- the verdict on a patch that uses SR-JV80 waves the unit lacks (verify
-  only proves the bytes, not the sound);
-- a SoundArtMedia `.MID` has JV patches, performances and rhythm sets mixed:
-  only the patches can go this way;
-- speed: 5 frames at 100 ms plus a 9-block read per patch, a few seconds each;
-- the library screen's `I` and `db-import` would need to offer it only when a
-  unit is connected, and say plainly that the unit is being written to.
+- **the 128-patch batch on hardware.** Four checks: a DonSolaris `.syx`
+  against its vendor `.xvl`, expecting identical bytes; Headwall's 38 in
+  its BestOf `.xvl`; SoundArtMedia `AMB_COL1.MID` name checks; and a full
+  196-slot capture after each run compared with the verified backup.
+- **how flagged non-INT patches sound.** Conversion verifies the bytes,
+  not the sound, on a unit without that PCM card or expansion.
+- **JV performances and rhythm sets.** Not converted; refused by name.
+- **whether the 0.5 s settle can be shorter.** It is a guess copied from
+  the §19 probe, not a measurement.
 

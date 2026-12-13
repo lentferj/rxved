@@ -15,12 +15,12 @@
 # FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
 # details.
 
-"""The ``db-*`` commands: a local library, never a device write.
+"""The ``db-*`` commands for the local library and explicit device operations.
 
 Import, listing, annotations, duplicate reports and capture all store the
 XV-2020's own bodies in the shared :mod:`vinsynlib.syxdb` store. Capture
-reads the instrument; nothing here sends a patch, selects a sound or
-restores hardware.
+reads the instrument; restore writes a backed-up user slot, and JV import
+uses the temporary edit buffer.
 
 Two rules shape the file access:
 
@@ -47,13 +47,13 @@ import time
 import urllib.parse
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from vinsynlib import render, syxdb
 
 from xv import banks
 from xv import capture as cap
-from xv import importer, records, restore
+from xv import importer, jv, jvconvert, layouts, records, restore
 from xv import syxdb as libdb
 from xv.layouts import KINDS
 
@@ -87,8 +87,9 @@ OFFLINE_COMMANDS: tuple[str, ...] = (
 )
 
 #: The ``db-*`` commands that talk to the instrument: one reads it, one
-#: writes a single record back into a user slot.
-DEVICE_COMMANDS: tuple[str, ...] = ("db-capture", "db-restore")
+#: writes a single record back into a user slot, and one converts JV-1080
+#: patches through the edit buffer.
+DEVICE_COMMANDS: tuple[str, ...] = ("db-capture", "db-restore", "db-jv-import")
 
 
 class UsageError(ValueError):
@@ -107,10 +108,10 @@ def _target_path(path: str | None) -> str:
 
 
 def _capture_target(args: argparse.Namespace) -> str:
-    """The library to use for a capture: memory, for an implicit demo target.
+    """The library for device-generated records, demo-safe by default.
 
-    A demo sweep invents its data, so an unnamed ``--db`` must not resolve
-    to the user's real, persistent library -- the same rule
+    A demo sweep or conversion invents its data, so an unnamed ``--db`` must
+    not resolve to the user's real, persistent library -- the same rule
     :func:`_capture_notes` already applies to the favourites snapshot. An
     explicit ``--db`` is still honoured, even in demo.
     """
@@ -198,6 +199,28 @@ def _check_target(store: syxdb.SyxLibrary) -> None:
             raise ValueError(
                 f"library row {row.id} is not a valid {row.kind} body: {exc}"
             ) from exc
+
+
+def _probe_existing_target(resolved: str) -> None:
+    """Refuse a broken or incompatible existing library, before any MIDI.
+
+    An existing target is checked now, not after the device has already
+    answered: a broken file or an incompatible schema is refused before
+    any MIDI is opened, not after a slot is read. A missing target is
+    fine -- the command that writes creates it -- and ``":memory:"`` has
+    nothing on disk to probe.
+    """
+    if resolved == ":memory:":
+        return
+    if os.path.isdir(resolved):
+        raise UsageError(f"{resolved} is a directory, not a library file")
+    if not os.path.exists(resolved):
+        return
+    try:
+        with snapshot_store(resolved) as probe:
+            _check_target(probe)
+    except (ValueError, sqlite3.Error, OSError, RuntimeError) as exc:
+        raise UsageError(str(exc)) from exc
 
 
 # --- shared reporting --------------------------------------------------------
@@ -712,6 +735,254 @@ def _cmd_capture(args: argparse.Namespace, device: Any) -> int:
     return 1 if partial else 0
 
 
+# --- JV conversion import ----------------------------------------------------
+
+
+def _jv_display(patch: jv.JvPatch) -> str:
+    """A JV patch for a message: its area and display slot, no row id."""
+    if patch.slot is None:
+        return patch.area_label
+    return f"{patch.area_label} {patch.slot:03d}"
+
+
+def _jv_note(non_internal: tuple[int, ...]) -> str:
+    """The stored note for a conversion whose source tones may not survive."""
+    if not non_internal:
+        return ""
+    tones = ", ".join(map(str, non_internal))
+    return (
+        f"JV source tone(s) {tones} use a non-INT wave group "
+        "(PCM card or expansion board); this conversion may sound different"
+    )
+
+
+def _jv_plan_and_summaries(
+    args: argparse.Namespace,
+) -> tuple[tuple[tuple[str, jv.JvPatch], ...], tuple[str, ...]]:
+    """Every JV patch in the named files, in file order, with per-file summaries.
+
+    Each file is read before any port opens. A directory, an unreadable
+    file or a file with no JV patches is refused by name here, so the
+    refusal costs a message rather than a conversion started on nothing.
+    The summary for a file names the JV material that is not converted
+    (performances, rhythm sets and the like), via
+    :func:`xv.importer.jv_summary`.
+    """
+    plan: list[tuple[str, jv.JvPatch]] = []
+    summaries: list[str] = []
+    for path in args.file:
+        if os.path.isdir(path):
+            raise UsageError(f"{path} is a directory, not a file")
+        try:
+            source = importer.read_import(path)
+        except (OSError, ValueError) as exc:
+            raise UsageError(f"{path}: {exc}", 1) from exc
+        plan.extend((path, patch) for patch in source.jv_patches)
+        variants = tuple(p.variant for p in source.jv_patches)
+        summary = importer.jv_summary(
+            len(source.jv_patches), source.jv_other, variants=variants
+        )
+        summaries.append(f"{path}: {summary}")
+    if not plan:
+        raise UsageError(
+            "no JV-1080 or JV-2080 patches in "
+            + ", ".join(args.file)
+            + "; "
+            + "; ".join(summaries),
+            1,
+        )
+    return tuple(plan), tuple(summaries)
+
+
+def _jv_plan_from_args(
+    args: argparse.Namespace,
+) -> tuple[tuple[tuple[str, jv.JvPatch], ...], tuple[str, ...]]:
+    """The plan preflight built, rebuilding it only if a caller skipped that."""
+    cached_plan = getattr(args, "jv_plan", None)
+    cached_summaries = getattr(args, "jv_summaries", None)
+    if isinstance(cached_plan, tuple) and isinstance(cached_summaries, tuple):
+        plan = cast("tuple[tuple[str, jv.JvPatch], ...]", cached_plan)
+        summaries = cast("tuple[str, ...]", cached_summaries)
+        return plan, summaries
+    return _jv_plan_and_summaries(args)
+
+
+def _preflight_jv_import(args: argparse.Namespace) -> None:
+    """Refuse a JV conversion that cannot or must not run, before any port.
+
+    Reads every file, probes an existing target library the way the
+    capture branch does, and -- without ``--yes`` -- refuses with the
+    plan and its rough duration, having sent nothing. The duration is
+    stated as ``about``: it counts two gap-length waits per patch at the
+    chosen pacing, which is an estimate, not a measurement.
+    """
+    plan, summaries = _jv_plan_and_summaries(args)
+    args.jv_plan = plan
+    args.jv_summaries = summaries
+    _probe_existing_target(_capture_target(args))
+    if getattr(args, "yes", False):
+        return
+    gap_value = getattr(args, "gap", None)
+    gap = float(gap_value) if gap_value is not None else jvconvert.JV_PACE
+    minutes = max(1, round(len(plan) * 2.0 * (gap / 0.1) / 60))
+    raise UsageError(
+        f"this sends {len(plan)} JV patch(es) from {len(args.file)} "
+        "file(s) to the XV-2020, one at a time, through its JV temporary "
+        "patch area (03 00 xx 00); the edit buffer is replaced during the "
+        f"run and restored afterwards; about {minutes} min at {gap} s "
+        "pacing. Nothing has been sent. Re-run with --yes.",
+        2,
+    )
+
+
+def _apply_jv_pace(device: Any, args: argparse.Namespace) -> None:
+    """Pace a conversion: ``--gap`` if given, else the proven JV pace.
+
+    Refused rather than ignored on a device with no settable pace, for
+    the same reason as :func:`_apply_pace`: an accepted-and-ignored flag
+    would say the conversion was slowed when it was not.
+    """
+    if getattr(args, "gap", None) is not None:
+        _apply_pace(device, args)
+        return
+    pace = getattr(device, "pace", None)
+    if pace is None:
+        raise UsageError("this device has no settable send pace")
+    pace(jvconvert.JV_PACE)
+
+
+def _report_jv_outcome(outcome: jvconvert.ConvertOutcome) -> None:
+    """A conversion sweep's failures and edit-buffer verdict, on stderr."""
+    for failure in outcome.failures:
+        print(f"  {_jv_display(failure.patch)}: {failure.reason}", file=sys.stderr)
+    if outcome.stopped_by_timeout:
+        print(
+            "stopped: the unit went silent; "
+            f"{len(outcome.unattempted)} patch(es) not sent",
+            file=sys.stderr,
+        )
+    if outcome.restored is True:
+        print("edit buffer restored", file=sys.stderr)
+    elif outcome.restored is False:
+        print(
+            f"WARNING: the edit buffer was NOT restored: {outcome.restore_detail}",
+            file=sys.stderr,
+        )
+
+
+def _jv_succeeded(outcome: jvconvert.ConvertOutcome) -> bool:
+    """Whether a conversion sweep may be reported as wholly successful."""
+    return not (
+        outcome.failures
+        or outcome.unattempted
+        or outcome.cancelled
+        or outcome.restored is not True
+    )
+
+
+def _store_jv_records(
+    args: argparse.Namespace,
+    plan: tuple[tuple[str, jv.JvPatch], ...],
+    outcome: jvconvert.ConvertOutcome,
+) -> WalkResult | None:
+    """Store converted patches under the usual policy, or ``None`` if refused.
+
+    The conversion already happened, so a refusal here -- a target this
+    build cannot mix with, or a transaction that rolls back -- is
+    reported and the caller exits 1 rather than claiming success for
+    patches that are not in the library.
+    """
+    policy = syxdb.policy_of(args)
+    with mutable_store(_capture_target(args)) as store:
+        try:
+            _check_target(store)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return None
+        result = WalkResult()
+        try:
+            with store.transaction():
+                for converted in outcome.records:
+                    display = _jv_display(converted.patch)
+                    if not _decide(store, converted.body, "patch", policy, display):
+                        result.skipped += 1
+                        continue
+                    store.insert_record(
+                        converted.body,
+                        kind="patch",
+                        source_kind="jv",
+                        source_path=plan[converted.index][0],
+                        source_slot=converted.patch.slot,
+                        source_label=converted.patch.area_label,
+                        note=_jv_note(converted.non_internal),
+                    )
+                    result.inserted += 1
+        except (sqlite3.Error, ValueError, KeyError) as exc:
+            print(f"JV import rolled back: {exc}", file=sys.stderr)
+            return None
+    return result
+
+
+def _cmd_jv_import(args: argparse.Namespace, device: Any) -> int:
+    """Convert JV-1080/2080 patches through the XV-2020 and store the results.
+
+    This is a device command, deliberately separate from the port-free
+    ``db-import``: a JV patch becomes an XV patch only inside a connected
+    XV-2020, to whose JV temporary patch area (``03 00 xx 00``) its
+    frames are sent. That writes the unit's edit buffer -- bounded, and
+    restored by :func:`xv.jvconvert.convert` itself, so it is not the
+    arm-then-fire fence ``db-restore`` needs -- and never stored user
+    memory: the only addresses conversion frames may carry are the
+    temporary-area allowlist in :mod:`xv.jv`. ``db-import`` stays
+    port-free, which is why this is its own command, gated on ``--yes``
+    in preflight, before any port opens.
+    """
+    if device is None:
+        print("error: JV import needs a device (or --demo)", file=sys.stderr)
+        return 1
+    plan, summaries = _jv_plan_from_args(args)
+    _apply_jv_pace(device, args)
+    for line in summaries:
+        print(line)
+
+    def progress(
+        patch: jv.JvPatch,
+        attempted: int,
+        planned: int,
+        _failures: int,
+        _unattempted: int,
+    ) -> None:
+        label = "JV TEMP" if patch.slot is None else f"JV {patch.slot:03d} {patch.name}"
+        print(
+            render.progress(label, attempted, planned),
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    outcome = jvconvert.convert(device, [patch for _, patch in plan], progress=progress)
+    print("", file=sys.stderr)
+    if outcome.snapshot_error:
+        print(
+            "nothing sent: could not read the edit buffer first: "
+            f"{outcome.snapshot_error}",
+            file=sys.stderr,
+        )
+        return 1
+    _report_jv_outcome(outcome)
+    if outcome.cancelled:
+        print("cancelled; nothing stored", file=sys.stderr)
+        return 1
+    result = _store_jv_records(args, plan, outcome)
+    if result is None:
+        return 1
+    print(
+        f"converted {len(outcome.records)}, stored {result.inserted}, "
+        f"skipped {result.skipped}"
+    )
+    return 0 if _jv_succeeded(outcome) else 1
+
+
 # --- restore -----------------------------------------------------------------
 
 
@@ -819,10 +1090,13 @@ def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]
             1,
         )
     if outcome.failures or outcome.unattempted or not outcome.records:
+        details = "; ".join(
+            f"{failure.slot}: {failure.reason}" for failure in outcome.failures
+        )
         raise UsageError(
             f"backup incomplete ({len(outcome.failures)} failed, "
             f"{len(outcome.unattempted)} unattempted); nothing was written "
-            f"to the instrument",
+            f"to the instrument" + (f": {details}" if details else ""),
             1,
         )
     store = libdb.store(path)
@@ -869,6 +1143,8 @@ def _cmd_restore(args: argparse.Namespace, device: Any) -> int:
     name what is about to be replaced, then send block by block and read
     each one back. A failed backup returns before the first DT1.
     """
+    if not getattr(args, "yes", False):
+        raise UsageError("restore requires --yes; nothing has been sent", 2)
     if device is None:
         print("error: restore needs a device (or --demo)", file=sys.stderr)
         return 1
@@ -884,19 +1160,38 @@ def _cmd_restore(args: argparse.Namespace, device: Any) -> int:
         f"({previous}) with {name!r}"
     )
 
+    completed = 0
+
     def progress(done: int, total: int) -> None:
+        nonlocal completed
+        completed = done
         print(
             render.progress("block", done, total), end="", file=sys.stderr, flush=True
         )
 
-    mismatched = device.write_record_blocks(
-        plan.kind, plan.base, plan.body, on_progress=progress
-    )
+    try:
+        mismatched = device.write_record_blocks(
+            plan.kind, plan.base, plan.body, on_progress=progress
+        )
+    except (Exception, KeyboardInterrupt) as exc:
+        labels = [block.label for block in layouts.LAYOUTS[plan.kind].blocks]
+        finished = ", ".join(labels[:completed]) or "none reported"
+        possible = labels[completed] if completed < len(labels) else "unknown"
+        print(
+            f"\nWARNING: {restore.describe(plan.bank_id, plan.slot)} may be "
+            f"partially overwritten. Blocks completed before failure: {finished}; "
+            f"next block possibly attempted: {possible}. Sends are unacknowledged; "
+            f"unconfirmed writes may not have landed. Backup: {path}. "
+            f"Failure: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 130 if isinstance(exc, KeyboardInterrupt) else 1
     print("", file=sys.stderr)
     if mismatched:
         print(
-            f"WARNING: {len(mismatched)} block(s) did not read back as "
-            f"written: {', '.join(mismatched)}. The backup is at {path}.",
+            f"WARNING: {restore.describe(plan.bank_id, plan.slot)} may be "
+            f"partially overwritten: {len(mismatched)} block(s) did not read "
+            f"back as written: {', '.join(mismatched)}. The backup is at {path}.",
             file=sys.stderr,
         )
         return 1
@@ -923,7 +1218,7 @@ def add_import_flags(
 
 
 def _add_gap_flag(sp: argparse.ArgumentParser, what: str) -> None:
-    """The pace knob both device commands take, with the measured value."""
+    """The pace knob the device commands take, with the measured value."""
     sp.add_argument(
         "--gap",
         type=float,
@@ -936,7 +1231,7 @@ def _add_gap_flag(sp: argparse.ArgumentParser, what: str) -> None:
 
 
 def register(sub: Any) -> None:
-    """Add the eight ``db-*`` commands to the CLI's subparsers."""
+    """Add the ten ``db-*`` commands to the CLI's subparsers."""
     sp = sub.add_parser("db-import", help="import SysEx records into the library")
     add_import_flags(sp, files=True)
     sp.set_defaults(handler=_cmd_import)
@@ -1051,6 +1346,19 @@ def register(sub: Any) -> None:
     _add_gap_flag(sp, "the pre-write backup")
     sp.set_defaults(handler=_cmd_restore, needs_device=True)
 
+    sp = sub.add_parser(
+        "db-jv-import",
+        help="convert JV-1080/2080 patches through the XV-2020 and store them",
+    )
+    add_import_flags(sp, dry_run=False, files=True, kind=False)
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm; without it nothing is sent",
+    )
+    _add_gap_flag(sp, "the conversion")
+    sp.set_defaults(handler=_cmd_jv_import, needs_device=True)
+
 
 # --- preflight and dispatch --------------------------------------------------
 
@@ -1058,7 +1366,7 @@ def register(sub: Any) -> None:
 def preflight(args: argparse.Namespace) -> None:
     """Everything that can be refused before a port or library is opened."""
     command = args.command
-    if command in ("db-capture", "db-restore"):
+    if command in ("db-capture", "db-restore", "db-jv-import"):
         gap = getattr(args, "gap", None)
         if gap is not None and not 0 <= gap <= 5:
             raise UsageError(f"--gap is 0-5 seconds, not {gap}")
@@ -1075,28 +1383,13 @@ def preflight(args: argparse.Namespace) -> None:
             cap.selection(args.bank, args.slot or ())
         except (LookupError, ValueError) as exc:
             raise UsageError(str(exc)) from exc
-        resolved = _capture_target(args)
-        if resolved != ":memory:":
-            if os.path.isdir(resolved):
-                raise UsageError(f"{resolved} is a directory, not a library file")
-            # An existing target is checked now, not after the device has
-            # already answered: a broken file or an incompatible schema is
-            # refused before any MIDI is opened, not after a slot is read.
-            if os.path.exists(resolved):
-                try:
-                    with snapshot_store(resolved) as probe:
-                        _check_target(probe)
-                except (
-                    ValueError,
-                    sqlite3.Error,
-                    OSError,
-                    RuntimeError,
-                ) as exc:
-                    raise UsageError(str(exc)) from exc
+        _probe_existing_target(_capture_target(args))
         try:
             _capture_notes(args)
         except (sqlite3.Error, RuntimeError, OSError) as exc:
             raise UsageError(str(exc)) from exc
+    elif command == "db-jv-import":
+        _preflight_jv_import(args)
     elif command == "db-import":
         for path in args.file:
             if os.path.isdir(path):

@@ -29,12 +29,15 @@ from rxved_fixtures import (
     block_for,
     dt1_frame,
     frames_for_record,
+    jv_dt1_frame,
+    jv_patch_frames,
     record_for,
     xvl_file,
 )
 from vinsynlib import sysex
 from xv import messages as m
-from xv.importer import read_import
+from xv import records
+from xv.importer import jv_summary, read_import
 
 
 # --- a small standard-library SMF writer ------------------------------------
@@ -235,13 +238,28 @@ class TestRaw:
         first = frames_for_record("patch", m.user_patch_address(1), seed=1)
         second = frames_for_record("patch", m.user_patch_address(2), seed=2)
         # A raw stream must start with F0, so the "junk before" is a dangling
-        # header: it is dropped when the next F0 arrives, and counted.
+        # header, diagnosed separately from the bytes between frames.
         data = b"\xf0\x01\x02" + b"".join(first) + b"\x03\x04\x05" + b"".join(second)
         source = imported(tmp_path, "invented.syx", data)
         assert [record.slot for record in source.records] == [1, 2]
-        assert categories(source) == ["skipped"]
+        assert categories(source) == ["skipped", "unterminated"]
         assert source.issues[0].location == "stream"
-        assert "6 bytes" in source.issues[0].detail
+        assert "3 bytes" in source.issues[0].detail
+        assert source.issues[1].location == "frame 1"
+
+    def test_interrupted_and_trailing_frames_are_reported(self, tmp_path):
+        good = frames_for_record("patch", m.user_patch_address(1), seed=1)
+        data = b"\xf0\x01\xf0\x02" + b"".join(good) + b"\xf0\x03"
+        source = imported(tmp_path, "invented.syx", data)
+        assert [record.body for record in source.records] == [
+            record_for("patch", seed=1)
+        ]
+        assert source.records[0].first_frame_ordinal == 3
+        assert [(issue.location, issue.category) for issue in source.issues] == [
+            ("frame 1", "unterminated"),
+            ("frame 2", "unterminated"),
+            (f"frame {len(good) + 3}", "unterminated"),
+        ]
 
 
 # --- assembly issues -------------------------------------------------------
@@ -431,6 +449,103 @@ class TestSqs:
         assert source.records == ()
         assert source.native_bodies == 0
         assert categories(source) == ["empty"]
+
+
+# --- JV-1080 patches --------------------------------------------------------
+
+
+class TestJvPatches:
+    def jv_patch_data(self):
+        frames: list[bytes] = []
+        names = ("Quartz Pot", "Moss Lantern", "Amber Sconce")
+        for index, name in enumerate(names):
+            frames.extend(jv_patch_frames((0x11, index, 0, 0), name))
+        return b"".join(frames), names
+
+    def test_three_jv_user_patches_are_carried_not_imported(self, tmp_path):
+        data, names = self.jv_patch_data()
+        source = imported(tmp_path, "invented.syx", data)
+        assert source.records == ()
+        assert len(source.jv_patches) == 3
+        assert [patch.slot for patch in source.jv_patches] == [1, 2, 3]
+        assert [patch.area_label for patch in source.jv_patches] == ["JV USER"] * 3
+        assert [patch.name for patch in source.jv_patches] == list(names)
+        assert source.issues[0].location == "file"
+        assert source.issues[0].category == "jv"
+        assert source.issues[0].detail.startswith("3 JV-1080-compatible patch(es)")
+        assert not any(
+            "frame(s) of Roland model 6A" in issue.detail for issue in source.issues
+        )
+        assert source.other_roland == 15
+
+    def test_jv_patches_with_performance_and_rhythm_are_summarised(self, tmp_path):
+        data, _names = self.jv_patch_data()
+        data += jv_dt1_frame((0x10, 0x00, 0x00, 0x00), bytes(4))
+        data += jv_dt1_frame((0x10, 0x40, 0x00, 0x00), bytes(4))
+        source = imported(tmp_path, "invented.syx", data)
+        assert len(source.jv_patches) == 3
+        assert source.jv_other == (("performance", 1), ("rhythm", 1))
+        assert "1 performance(s)" in source.issues[0].detail
+        assert "1 rhythm set(s)" in source.issues[0].detail
+
+    def test_incomplete_jv_patch_issues_are_prefixed(self, tmp_path):
+        frames = jv_patch_frames((0x11, 0, 0, 0), "Quartz Pot")
+        frames += jv_patch_frames((0x11, 1, 0, 0), "Moss Lantern")[:1]
+        source = imported(tmp_path, "invented.syx", b"".join(frames))
+        assert len(source.jv_patches) == 1
+        assert categories(source) == ["jv", "jv incomplete"]
+
+    @pytest.mark.parametrize("problem", ["block", "checksum", "incomplete"])
+    def test_jv_issue_survives_without_assembled_material(self, tmp_path, problem):
+        if problem == "block":
+            frame = jv_dt1_frame((0x11, 0, 0, 0), bytes(10))
+        elif problem == "checksum":
+            bad = bytearray(jv_patch_frames((0x11, 0, 0, 0), "Quartz Pot")[0])
+            bad[-2] ^= 1
+            frame = bytes(bad)
+        else:
+            frame = jv_patch_frames((0x11, 0, 0, 0), "Quartz Pot")[0]
+        source = imported(tmp_path, "invented.syx", frame)
+        assert source.jv_patches == () and source.jv_other == ()
+        issue = next(
+            issue for issue in source.issues if issue.category == f"jv {problem}"
+        )
+        assert issue.location == "frame 1"
+        assert issue.detail
+        assert "unsupported" in categories(source)
+        assert "jv" not in categories(source)
+        assert source.other_roland == 1
+
+    def test_mixed_jv_layouts_report_compatible_variants(self, tmp_path):
+        first = jv_patch_frames((0x11, 0, 0, 0), "Quartz Pot")
+        second = jv_patch_frames((0x11, 1, 0, 0), "Moss Lantern")
+        second[0] = jv_dt1_frame((0x11, 1, 0, 0), second[0][9:-2] + bytes(2))
+        source = imported(tmp_path, "invented.syx", b"".join(first + second))
+        assert len(source.jv_patches) == 2
+        assert "JV-1080-compatible/JV-2080-compatible" in source.issues[0].detail
+
+    def test_xv_only_file_has_no_jv_material(self, tmp_path):
+        source = imported(tmp_path, "invented.syx", b"".join(patch_frames([1])))
+        assert len(source.records) == 1
+        assert source.jv_patches == ()
+        assert source.jv_other == ()
+
+    def test_quiet_models_suppress_only_the_unsupported_issue(self):
+        frames = jv_patch_frames((0x11, 0, 0, 0), "Quartz Pot")
+        inputs = [
+            records.FrameInput(frame=frame, location=f"frame {index}", ordinal=index)
+            for index, frame in enumerate(frames, start=1)
+        ]
+        loud = records.assemble(inputs)
+        quiet = records.assemble(inputs, quiet_models=frozenset({"6A"}))
+        assert loud.other_roland == quiet.other_roland == len(frames)
+        assert any(issue.category == "unsupported" for issue in loud.issues)
+        assert not any(issue.category == "unsupported" for issue in quiet.issues)
+
+    def test_jv_summary_with_no_patches(self):
+        assert jv_summary(0, [("performance", 2)]) == (
+            "no JV patches; not convertible: 2 performance(s)"
+        )
 
 
 # --- the input is only ever read -------------------------------------------

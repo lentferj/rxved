@@ -76,6 +76,7 @@ import rtmidi  # noqa: E402
 from vinsynlib import midi
 
 from xv import banks
+from xv import jv
 from xv import layouts
 from xv import messages as m
 from xv import preview
@@ -1825,6 +1826,52 @@ class XvBridge:
                 if bytes(back) != payload:
                     mismatched.append(block.label)
         return mismatched
+
+    #: Gap between the five JV frames, seconds. 0.1 s is the pace the §19
+    #: probe used and the only one proven on this unit; 20 ms wedged it (§15).
+    JV_FRAME_GAP = 0.1
+    #: Wait after the last JV frame before reading the result back. A GUESS
+    #: copied from the §19 probe, not a measurement (RESOLUTION_NOTES §20).
+    JV_SETTLE = 0.5
+
+    def convert_jv_patch(
+        self, patch, *, timeout: Optional[float] = None, lock=None
+    ) -> bytes:
+        """Send one JV-1080 patch to the JV temporary area; read the XV patch back.
+
+        Bounded write: only the edit buffer is written -- the JV
+        temporary patch (``03 00 xx 00``) becomes the XV temporary patch
+        (``1F 00 00 00``) that this returns. Stored user memory is never
+        addressed: not the JV user patches at ``11 nn``, and not any XV
+        user bank. The allowlist in :mod:`xv.jv` refuses any frame set
+        that is not exactly the five temporary-patch frames, and it is
+        checked again here before anything is sent.
+
+        It replaces whatever unsaved edits the edit buffer held, so
+        callers snapshot and restore the buffer themselves
+        (:mod:`xv.jvconvert`) and the TUI requires the write gate before
+        calling this. The five frames are paced at :data:`JV_FRAME_GAP`
+        -- the only pace proven on this unit (RESOLUTION_NOTES §15,
+        §19) -- followed by a :data:`JV_SETTLE` wait before the
+        converted patch is read back.
+        """
+        frames = jv.conversion_frames(patch, device=self.device_id)
+        jv.check_conversion_frames(frames)
+        if lock is not None:
+            with lock:
+                self._drain()
+                for frame in frames:
+                    self._send(frame)
+                    time.sleep(self.JV_FRAME_GAP)
+        else:
+            self._drain()
+            for frame in frames:
+                self._send(frame)
+                time.sleep(self.JV_FRAME_GAP)
+        time.sleep(self.JV_SETTLE)
+        return self.read_record(
+            "patch", m.temporary_patch_address(), timeout=timeout, lock=lock
+        )
 
     def audition(
         self,

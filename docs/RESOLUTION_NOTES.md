@@ -1398,3 +1398,79 @@ operation.
   isolated and is not relied on.
 - Whether a *stored* slot can be written the same way (JV user-area
   addresses) was deliberately not tried: that would write user memory.
+
+## §20 — Importing JV-1080 patches through the unit (2026-12-13)
+
+**Basis.** §19 proved the conversion itself: sending the five DT1 frames
+of one JV-1080 patch (model ID `6A`, re-addressed to the JV-1080 temporary
+patch at `03 00 xx 00`) made the XV-2020 convert it, and reading the XV
+temporary patch (`1F 00 00 00`, 948 bytes) gave bytes identical to the
+vendor's own `.xvl` conversion of the same patch. This section records
+how that one-off probe becomes a feature, as implemented on
+`feature/jv-import`. Subsequent hardware checks at 100 ms matched 128
+DonSolaris patches against their companion library and 38 Headwall
+patches against its BestOf library, byte for byte. The Headwall comparison
+used a separate probe, not the CLI. The buffer read back restored.
+
+Headwall's 74-byte Common matches a JV-2080-compatible layout. Its final
+two bytes must be preserved: trimming them changed the converted result.
+The model ID alone does not distinguish the source instrument. A third-party
+JV-2080 parameter map describes offsets 72 and 73 as clock source and patch
+category; this attribution has not been checked against the original manual:
+https://github.com/tgoelles/jv2080-max-for-live/blob/main/device/jv2080_params.js
+
+**`xv/jv.py` (pure).** JV DT1 recognition: model `6A`, one byte (JV-1080
+Owner's Manual p. 149). Patch assembly accepts only the JV user patch
+area (`11 nn 00 00`) and the patch-mode temporary area (`03 00 00 00`) —
+Common 72 or 74 bytes at `00 00`, Tones 129 bytes at `10 00`, `12 00`, `14 00`
+and `16 00` (OM pp. 150-153). Other JV areas (performances `10 00-1F`,
+rhythm sets `10 40/41`, system `00`) are counted, not assembled.
+`conversion_frames()` re-addresses a patch to exactly five allowlisted
+addresses — `03 00 00 00`, `03 00 10 00`, `03 00 12 00`, `03 00 14 00`,
+`03 00 16 00` — and refuses anything else before a byte could be sent,
+because a DT1 to `11 nn` would overwrite the XV's stored user memory.
+The manual's worked example (OM p. 150: `F0 41 10 6A 12 01 00 00 28 06 51
+F7`, checksum `51H`) is a unit test. Tones whose Wave Group (tone byte
+`01`, OM p. 152) is not INT are flagged: they may convert, but may sound
+different on an XV-2020 without that PCM card or expansion.
+
+**`xv/importer.py`.** A JV file still imports nothing offline. Its
+report instead says how many patches are convertible through a
+connected unit and how many performances and rhythm sets are not.
+
+**`XvBridge.convert_jv_patch()`.** Sends the five frames with at least
+0.1 s between them, waits a settle of 0.5 s — a guess copied from the
+§19 probe, not a measurement — and reads `1F 00 00 00` back. Reads
+filter by XV model and address, so the JV echo seen in §19 (6
+unsolicited messages) cannot satisfy a read. This is a third bounded
+write to the edit buffer, besides the preview and the multi-mode part
+parameters; nothing stored is addressed.
+
+**`xv/jvconvert.py`.** Snapshots the edit buffer first: a failed
+snapshot means nothing is sent. Per patch it converts and checks that
+the converted name equals the JV name — a mismatch is that patch
+failed. A timeout stops the sweep (the §15 stall: a silent unit is not
+pushed further), and a cancel is honoured between patches. The snapshot
+is always restored in `finally` and verified by reading back, with a
+failed restore reported separately. Default pace 0.1 s — the only pace
+proven on this unit (20 ms wedged it, §15).
+
+**CLI.** `rxvcli db-jv-import FILE... --yes [--gap S]` is a separate
+command so that `db-import` keeps never opening a port. Without `--yes`
+it states what would be sent and exits 2. Stored records carry
+`source_kind` "jv", the JV slot, and the label "JV USER" or "JV TEMP"
+for the source area; flagged patches get a note.
+
+**TUI.** The library's `I` on a JV file offers conversion only when a
+unit is connected and the write gate (`w`) is armed, after a confirm,
+with the capture progress modal. Results are staged through the normal
+duplicate policy.
+
+**Still unestablished.**
+
+- A full Headwall CLI conversion using the updated parser, followed by
+  a 196-slot capture compared with the verified backup.
+- How flagged non-INT patches sound — the bytes can verify while the
+  sound differs (§19).
+- JV performances and rhythm sets: not converted, refused by name.
+- Whether the 0.5 s settle can be shorter.

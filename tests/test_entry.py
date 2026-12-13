@@ -18,7 +18,7 @@ REQUIRED_BITS = (
     "error:",
     "vinsynlib",
     "pip install",
-    "vinsynlib>=0.6.0",
+    "vinsynlib>=0.6.1",
 )
 
 

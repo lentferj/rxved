@@ -23,6 +23,7 @@ against, and no port is opened by anything in this file.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -236,10 +237,80 @@ class TestTheCommand:
                 return []
 
         device = SilentDevice()
-        with pytest.raises(dbcli.UsageError, match="backup incomplete"):
+        with pytest.raises(
+            dbcli.UsageError, match=r"backup incomplete.*one of five causes"
+        ):
             dbcli.run(args, device)
         assert device.writes == []
         assert not (tmp_path / "bk.db").exists()
+
+    def test_handler_requires_yes_without_preflight(self, tmp_path: Path) -> None:
+        args = _args(
+            [
+                "db-restore",
+                "--file",
+                str(tmp_path / "missing"),
+                "--bank",
+                "USER",
+                "--slot",
+                "1",
+            ]
+        )
+        with pytest.raises(dbcli.UsageError, match="requires --yes"):
+            dbcli.run(args, object())
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            TimeoutError("silent"),
+            m.XvChecksumError("bad checksum"),
+            OSError("transport"),
+            KeyboardInterrupt(),
+        ],
+    )
+    def test_partial_write_reports_backup_and_blocks(
+        self, tmp_path: Path, monkeypatch, capsys, failure
+    ) -> None:
+        source = write_patch_file(tmp_path / "in.syx")
+        backup = tmp_path / "backup.db"
+        args = _args(
+            [
+                "db-restore",
+                "--file",
+                str(source),
+                "--bank",
+                "USER",
+                "--slot",
+                "1",
+                "--backup",
+                str(backup),
+                "--yes",
+            ]
+        )
+        monkeypatch.setattr(b, "SEND_GAP", 0)
+        monkeypatch.setattr(
+            dbcli,
+            "_backup_user_banks",
+            lambda device, path: (1, SimpleNamespace(records=())),
+        )
+
+        class FailingBridge(EchoBridge):
+            def request(self, address, size, *, timeout=None):
+                if len(self.sent) == 2:
+                    raise failure
+                return super().request(address, size, timeout=timeout)
+
+        device = FailingBridge()
+        assert dbcli.run(args, device) == (
+            130 if isinstance(failure, KeyboardInterrupt) else 1
+        )
+        err = capsys.readouterr().err
+        labels = [block.label for block in layouts.LAYOUTS["patch"].blocks]
+        assert "may be partially overwritten" in err
+        assert labels[0] in err and labels[1] in err
+        assert "unconfirmed writes may not have landed" in err
+        assert str(backup) in err
+        assert len(device.sent) == 2
 
     def test_record_with_id_is_refused(self, tmp_path: Path) -> None:
         args = _args(

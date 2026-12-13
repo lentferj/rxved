@@ -34,6 +34,8 @@ cannot be:
   data that is not a record; counted, not an error.
 * **bad checksum** -- an XV DT1 whose checksum fails. A named issue:
   corruption on our own conversation.
+* **malformed** -- an XV DT1 too short to contain its address and
+  checksum. A named issue rather than silently counting it as foreign.
 * **candidate** -- a well-formed XV DT1, matched against the block
   index by its exact address.
 
@@ -233,7 +235,14 @@ def _decode(frame: bytes) -> _Decoded:
     if frame[5] != messages.CMD_DT1:
         return _Decoded("other_xv")
     if len(frame) < 12:
-        return _Decoded("foreign")
+        return _Decoded(
+            "malformed",
+            detail=(
+                f"XV DT1 frame is too short: {len(frame)} bytes, expected at "
+                "least 12 for the header, four-byte address, checksum and "
+                "SysEx end; check for a truncated frame"
+            ),
+        )
     body = frame[6:-2]
     if any(byte > 0x7F for byte in body) or frame[-2] > 0x7F:
         return _Decoded("foreign")
@@ -433,11 +442,13 @@ def _unsupported_detail(model: str, count: int) -> str:
 def _closing_issues(
     other_models: dict[str, tuple[int, str]],
     partials: dict[tuple[str, Address], _Partial],
+    quiet_models: frozenset[str] = frozenset(),
 ) -> list[Issue]:
     """What is only known once the stream ends: foreign models, open records."""
     out = [
         Issue(first, "unsupported", _unsupported_detail(model, count))
         for model, (count, first) in other_models.items()
+        if model not in quiet_models
     ]
     for partial in sorted(partials.values(), key=lambda item: item.first_ordinal):
         out.append(
@@ -451,13 +462,21 @@ def _closing_issues(
     return out
 
 
-def assemble(inputs: Iterable[FrameInput]) -> Assembly:
+def assemble(
+    inputs: Iterable[FrameInput], *, quiet_models: frozenset[str] = frozenset()
+) -> Assembly:
     """Assemble whole records from a stream of frames, in input order.
 
     Records come out in completion order. Nothing is silently dropped
     or overwritten: every refusal is a named :class:`Issue`, every
     recognised non-record is one of the three counters, and a good
     record after a bad one still assembles.
+
+    Models named in ``quiet_models`` (hex strings such as ``"6A"``) are
+    still counted in ``other_roland`` exactly as before, but get no
+    ``"unsupported"`` closing issue: the caller is handling that model
+    itself and reporting it in its own terms. The default counts and
+    reports every foreign model, as before.
     """
     records: list[Record] = []
     issues: list[Issue] = []
@@ -479,8 +498,8 @@ def assemble(inputs: Iterable[FrameInput]) -> Assembly:
         if decoded.status == "other_xv":
             other_xv += 1
             continue
-        if decoded.status == "checksum":
-            issues.append(Issue(inp.location, "checksum", decoded.detail))
+        if decoded.status in ("checksum", "malformed"):
+            issues.append(Issue(inp.location, decoded.status, decoded.detail))
             continue
         located = _locate_any(decoded.address)
         if located is None:
@@ -500,7 +519,7 @@ def assemble(inputs: Iterable[FrameInput]) -> Assembly:
         record = _add_candidate(inp, decoded, located, partials, issues)
         if record is not None:
             records.append(record)
-    issues.extend(_closing_issues(other_models, partials))
+    issues.extend(_closing_issues(other_models, partials, quiet_models))
     return Assembly(
         records=tuple(records),
         issues=tuple(issues),

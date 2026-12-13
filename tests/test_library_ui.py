@@ -34,6 +34,7 @@ from vinsynlib.ui.modals import ChoiceScreen
 from rxved.app import RxvedApp
 from rxved.demo import DemoBridge
 from rxved.favorites import Favorites
+from rxved.screens import ReportScreen
 from rxved.syxdbui import XvLibraryScreen
 from xv import syxdb as libdb
 from xv.config import settings as xv_settings
@@ -265,6 +266,47 @@ class TestImport:
                 assert [(row.kind, row.name) for row in got] == [("patch", "Imported")]
                 assert got[0].source_kind == "syx"
                 assert got[0].source_slot == 3
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                report = app.screen
+                assert isinstance(report, ReportScreen)
+                assert "imported 1 row(s), skipped 0" in report.body
+                await pilot.press("escape")
+                await _until(pilot, lambda: isinstance(app.screen, XvLibraryScreen))
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_duplicate_skip_is_named_in_report(self, tmp_path: Path) -> None:
+        source = tmp_path / "duplicate.syx"
+        source.write_bytes(
+            b"".join(fx.frames_for_record("patch", (0x30, 2, 0, 0), name="Odd [red]"))
+        )
+        config_path = tmp_path / "config.toml"
+        xv_settings.save_ui_state("import_dir", str(tmp_path), str(config_path))
+        store = libdb.store(":memory:")
+        app, favorites = _build(
+            tmp_path, config_path=str(config_path), library_store=store
+        )
+        try:
+            from xv import importer
+
+            body = importer.read_import(str(source)).records[0].body
+            store.insert_record(body, kind="patch")
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                await pilot.press("I")
+                await _until(pilot, lambda: not isinstance(app.screen, XvLibraryScreen))
+                await pilot.press("down", "enter")
+                await _until(pilot, lambda: isinstance(app.screen, ChoiceScreen))
+                await pilot.press("down", "down", "enter")
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                report = app.screen
+                assert isinstance(report, ReportScreen)
+                assert "skipped 1" in report.body
+                rendered = str(report.query_one(".body", Static).render())
+                assert "'Odd [red]'" in rendered
+                assert "duplicate" in report.body.lower()
+                assert store.count() == 1
         finally:
             favorites.close()
             store.close()
@@ -362,6 +404,12 @@ class TestCapture:
                     row.source_slot
                     for row in got  # type: ignore[arg-type]
                 ) == [1, 2, 3, 4]
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                report = app.screen
+                assert isinstance(report, ReportScreen)
+                assert "captured 4 row(s), skipped 0" in report.body
+                await pilot.press("escape")
+                await _until(pilot, lambda: app.screen is screen)
                 assert app.screen is screen
         finally:
             favorites.close()

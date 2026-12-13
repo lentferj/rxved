@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import sqlite3
 import sys
 import threading
@@ -81,7 +82,7 @@ from rxved.library_capture import CaptureProgressScreen
 from rxved.library_preview import PreviewGate, XvLibraryPreviewer
 from rxved.scan import ScanOfferScreen, ScanScreen
 from rxved.syxdblib import SlotNote, StagedCaptureSource
-from rxved.syxdbui import XvLibraryScreen
+from rxved.syxdbui import XvLibraryScreen, jv_rows
 
 __all__ = [
     "RxvedApp",
@@ -3200,6 +3201,278 @@ class RxvedApp(App):
         # The shared walk has copied the items into its own rows; a
         # second ``c`` must not re-insert the same sweep.
         self._library_source.clear()
+
+    def request_library_jv_convert(
+        self, screen: XvLibraryScreen, source: Any, path: str
+    ) -> None:
+        """Offer to convert a picked file's JV-1080 patches through the unit.
+
+        Refused unless a bridge that can convert is connected and the
+        write gate is armed: a conversion loads each patch into the
+        edit buffer, which is the bounded temporary area the gate guards
+        for previews too. The conversion itself runs in a worker; this
+        method only asks, on the main thread.
+        """
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        # Imported here, not at module scope, so importing this module
+        # in demo mode does not pull in xv.bridge and rtmidi.
+        from xv import importer
+
+        patches = source.jv_patches
+        count = len(patches)
+        basename = os.path.basename(path)
+        bridge = self.bridge
+        if bridge is None or not hasattr(bridge, "convert_jv_patch"):
+            summary = importer.jv_summary(
+                count, source.jv_other, variants=tuple(p.variant for p in patches)
+            )
+            message = f"converting JV patches needs a connected XV-2020: {summary}"
+            hint = importer.sibling_hint(path)
+            if hint:
+                message += f" Note: {hint}."
+            self._say_on(screen, message, refused=True)
+            return
+        refusal = screen.preview_refusal()
+        if refusal is not None:
+            self._say_on(
+                screen,
+                f"{count} JV patch(es) in {basename}: converting "
+                f"writes the unit's edit buffer; {refusal}",
+                refused=True,
+            )
+            return
+        minutes = max(1, round(count * 2 / 60))
+        text = (
+            f"{count} JV patch(es) in {basename}. Convert them "
+            f"through the XV-2020? Each one is loaded into the edit "
+            f"buffer, which is saved first and restored afterwards; "
+            f"about {minutes} min."
+        )
+        if source.jv_other:
+            summary = importer.jv_summary(count, source.jv_other)
+            marker = "; not convertible: "
+            if marker in summary:
+                text += f" Not convertible: {summary.split(marker, 1)[1]}"
+        self.push_screen(
+            ConfirmScreen(text),
+            lambda yes: (
+                self._begin_library_jv(screen, patches, path)
+                if yes
+                else screen.say("JV conversion cancelled; nothing sent")
+            ),
+        )
+
+    def _begin_library_jv(
+        self, screen: XvLibraryScreen, patches: Any, path: str
+    ) -> None:
+        if self._library_screen is not screen or self.screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal = screen.preview_refusal()
+        if refusal is not None:
+            self._say_on(
+                screen, f"JV conversion: {refusal}; nothing sent", refused=True
+            )
+            return
+        # Set on the main thread, for the reason every other sweep in
+        # this app says: a @work(thread=True) method returns at once and
+        # would set the flag on its own thread.
+        self._busy = True
+        progress = CaptureProgressScreen(
+            f"JV patches from {os.path.basename(path)}", len(patches)
+        )
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._library_token = None
+            self._busy = False
+            raise
+        self.call_after_refresh(
+            self._start_library_jv, screen, patches, path, progress, token
+        )
+
+    def _start_library_jv(
+        self,
+        screen: XvLibraryScreen,
+        patches: Any,
+        path: str,
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        if token is not self._library_token:
+            return
+        self._library_jv_worker(screen, patches, path, progress, token)
+
+    def _authorize_library_jv(
+        self, screen: XvLibraryScreen, progress: CaptureProgressScreen, token: object
+    ) -> bool:
+        """Recheck the UI-owned gate on the main thread at worker start."""
+        if token is not self._library_token:
+            return False
+        if (
+            self._closing
+            or self._library_screen is not screen
+            or self.screen is not progress
+            or not self._busy
+            or progress.cancel.is_set()
+        ):
+            refusal = "library conversion is no longer active"
+        else:
+            refusal = screen.preview_refusal()
+        if refusal is None:
+            return True
+        self._retire_capture(progress, token)
+        self._busy = False
+        self._say_on(screen, f"JV conversion: {refusal}; nothing sent", refused=True)
+        return False
+
+    @work(thread=True)
+    def _library_jv_worker(
+        self,
+        screen: XvLibraryScreen,
+        patches: Any,
+        path: str,
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        """**MIDI only.** The screen and the staged import wait on the main thread.
+
+        ``xv.jvconvert.convert`` snapshots the edit buffer and restores
+        it itself; this worker only paces the bridge at the JV pace for
+        the duration of the sweep and puts the previous gap back, so a
+        conversion never leaves the unit paced at another sweep's gap.
+        """
+        from xv import jvconvert
+
+        if not self.call_from_thread(
+            self._authorize_library_jv, screen, progress, token
+        ):
+            return
+        pace = getattr(self.bridge, "pace", None)
+        previous = getattr(getattr(self.bridge, "_out", None), "_gap", None)
+        outcome = None
+        failure: Optional[BaseException] = None
+        try:
+            if pace is not None:
+                pace(jvconvert.JV_PACE)
+            outcome = jvconvert.convert(
+                self.bridge,
+                patches,
+                cancel=progress.cancel,
+                closing=lambda: self._closing,
+                progress=lambda patch, done, total, fails, unatt: (
+                    self.call_from_thread(
+                        progress.update_progress,
+                        done,
+                        failures=fails,
+                        unattempted=unatt,
+                    )
+                ),
+                lock=self._bridge_lock,
+            )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            if (
+                pace is not None
+                and isinstance(previous, (int, float))
+                and not isinstance(previous, bool)
+            ):
+                pace(previous)
+        if failure is not None:
+            self.call_from_thread(
+                self._library_jv_failed,
+                screen,
+                progress,
+                token,
+                str(failure),
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_library_jv, screen, progress, outcome, path, token
+            )
+
+    def _library_jv_failed(
+        self,
+        screen: XvLibraryScreen,
+        progress: CaptureProgressScreen,
+        token: object,
+        message: str,
+    ) -> None:
+        retired = self._retire_capture(progress, token)
+        self._busy = False
+        if not retired:
+            return
+        self._say_on(screen, f"JV conversion failed: {message}", refused=True)
+
+    def _finish_library_jv(
+        self,
+        screen: XvLibraryScreen,
+        progress: CaptureProgressScreen,
+        outcome: Any,
+        path: str,
+        token: object,
+    ) -> None:
+        retired = self._retire_capture(progress, token)
+        self._busy = False
+        if not retired:
+            return
+        if self._library_screen is not screen:
+            return
+        if outcome.snapshot_error:
+            message = (
+                "nothing sent: could not read the edit buffer first: "
+                f"{outcome.snapshot_error}"
+            )
+            refused = True
+        elif outcome.cancelled:
+            message = "JV conversion cancelled; nothing staged"
+            refused = True
+        else:
+            rows = jv_rows(outcome.records, path)
+            if rows:
+                screen.stage_import(rows)
+            else:
+                screen.stage_import()
+            message = self._jv_converted_message(outcome)
+            refused = False
+        suffix, restore_refused = self._jv_restore_status(outcome)
+        self._say_on(screen, message + suffix, refused=refused or restore_refused)
+
+    @staticmethod
+    def _jv_converted_message(outcome: Any) -> str:
+        message = f"converted {len(outcome.records)} of {outcome.planned} JV patch(es)"
+        if outcome.failures:
+            message += f"; {len(outcome.failures)} failed"
+        if outcome.stopped_by_timeout:
+            message += f"; stopped, unit silent, {len(outcome.unattempted)} not sent"
+        non_internal = sum(1 for record in outcome.records if record.non_internal)
+        if non_internal:
+            message += f"; {non_internal} use non-INT waves and may sound different"
+        return message
+
+    @staticmethod
+    def _jv_restore_status(outcome: Any) -> Tuple[str, bool]:
+        if outcome.restored is None:
+            return "", False
+        if outcome.restored:
+            return "; edit buffer restored", False
+        return (
+            f"; WARNING: edit buffer NOT restored: {outcome.restore_detail}",
+            True,
+        )
 
     def _cancel_library_captures(self) -> None:
         for cancel in list(self._capture_cancels):

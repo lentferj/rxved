@@ -42,7 +42,7 @@ import sys
 MINIMUM = (0, 6, 0)
 
 #: Where to get it; on PyPI since 0.2.0.
-SOURCE = "vinsynlib>=0.6.0"
+SOURCE = "vinsynlib>=0.6.1"
 
 
 def _release_parts(version: str, width: int) -> tuple[int, ...] | None:

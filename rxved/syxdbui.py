@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026  rxved contributors
 #
 # This file is part of rxved.
+# Import-run reporting follows emorphed's emorphed/syxdbui.py
+# (emorphed contributors), GPL-2.0-or-later.
 #
 # rxved is free software: you can redistribute it and/or modify it under the
 # terms of the GNU General Public License as published by the Free Software
@@ -40,18 +42,23 @@ from __future__ import annotations
 
 import contextlib
 import os
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 from textual.app import ComposeResult
 
 from rxved.picker import FilePickerScreen
-from rxved.screens import ConfirmScreen
+from rxved.screens import ConfirmScreen, ReportScreen
+from vinsynlib.syxdb import ImportRun
 from vinsynlib.ui.hints import KeyHints
 from vinsynlib.ui.library import LibraryScreen, SourceRow, markup_escape
 from xv import importer
 from xv import syxdb as libdb
 
-__all__ = ["LIBRARY_KEY_HINTS", "XvLibraryScreen"]
+if TYPE_CHECKING:
+    from xv import jvconvert
+
+__all__ = ["LIBRARY_KEY_HINTS", "XvLibraryScreen", "jv_rows"]
 
 #: The keys this screen answers, for its legend. The shared screen binds them
 #: but never shows them, and the application has no Footer. Only keys that do
@@ -97,6 +104,21 @@ def _escape(text: str) -> str:
     return markup_escape(text)
 
 
+def _skip_sentence(decision: Any) -> str:
+    """Describe the incoming row and the duplicate decision safely."""
+    reason = _escape(str(decision.reason or "skipped"))
+    row = decision.row
+    if row is None:
+        existing = getattr(getattr(decision.match, "row", None), "name", "")
+        return reason + (
+            f" (duplicate of {_escape(str(existing))})" if existing else ""
+        )
+    kind = _escape(str(row.kind or ""))
+    where = kind if row.slot is None else f"{kind} {row.slot}"
+    name = str(row.name or "")
+    return f"{where} {_escape(repr(name))}: {reason}" if name else f"{where}: {reason}"
+
+
 def _rows(source: importer.ImportSource, path: str) -> list[SourceRow]:
     rows: list[SourceRow] = []
     for record in source.records:
@@ -109,6 +131,33 @@ def _rows(source: importer.ImportSource, path: str) -> list[SourceRow]:
                 slot=record.slot,
                 source_kind=source.format,
                 source_label=record.area_label,
+                source_path=path,
+            )
+        )
+    return rows
+
+
+def jv_rows(
+    converted: Iterable[jvconvert.ConvertedPatch], path: str
+) -> list[SourceRow]:
+    """Rows for patches converted through the unit, provenance kept.
+
+    The name is read back from the converted body the way a file import
+    reads it from its own; the slot and area label are the JV patch's
+    own, which is where the sound came from.
+    """
+    rows: list[SourceRow] = []
+    for record in converted:
+        patch = record.patch
+        name = libdb.CODEC.name(record.body, "patch").rstrip()
+        rows.append(
+            SourceRow(
+                name,
+                record.body,
+                "patch",
+                slot=patch.slot,
+                source_kind="jv",
+                source_label=patch.area_label,
                 source_path=path,
             )
         )
@@ -146,6 +195,30 @@ class XvLibraryScreen(LibraryScreen):
     def compose(self) -> ComposeResult:
         yield from super().compose()
         yield _LibraryLegend(LIBRARY_KEY_HINTS)
+
+    def report_import_run(
+        self,
+        run: ImportRun,
+        *,
+        verb: str,
+        inserted: int,
+        stopped: bool,
+        tail: str,
+    ) -> None:
+        """Show each finished import or capture, as in emorphed."""
+        if self.app.screen is not self:
+            return
+        lines = [f"{verb} {inserted} row(s), skipped {len(run.skipped)}{_escape(tail)}"]
+        if run.asked:
+            lines.append(f"asked about {len(run.asked)} duplicate(s)")
+        if run.skipped:
+            lines.extend(("", "skipped:"))
+            for skip in run.skipped:
+                lines.append(f"  {_skip_sentence(skip)}")
+        if stopped:
+            lines.extend(("", "the run was stopped before its last row"))
+        title = "Capture report" if verb == "captured" else "Import report"
+        self.app.push_screen(ReportScreen(title, "\n".join(lines)))
 
     def __init__(
         self,
@@ -270,6 +343,12 @@ class XvLibraryScreen(LibraryScreen):
             return
         self._remember_folder(path)
         rows = _rows(source, path)
+        if not rows and source.jv_patches:
+            app: Any = self.app
+            request = getattr(app, "request_library_jv_convert", None)
+            if request is not None:
+                request(self, source, path)
+                return
         if not rows:
             self.stage_import()
             self.say(_escape(_nothing_imported(source, path)), refused=True)

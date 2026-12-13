@@ -33,6 +33,7 @@ __all__ = [
     "dt1_frame",
     "frames_for_record",
     "jv_dt1_frame",
+    "jv_patch_frames",
     "record_for",
     "xvl_file",
 ]
@@ -159,6 +160,51 @@ def jv_dt1_frame(
         + bytes(payload)
         + bytes((messages.checksum(payload), messages.SYSEX_END))
     )
+
+
+def jv_patch_frames(
+    base: tuple[int, int, int, int],
+    name: str,
+    *,
+    device: int = 0x10,
+    wave_groups: tuple[int, int, int, int] = (0, 0, 0, 0),
+    tone_switches: tuple[int, int, int, int] = (1, 1, 1, 1),
+) -> list[bytes]:
+    """Five invented JV-1080 patch frames: Common (72 bytes, name in the
+    first 12) and 4 Tones (129 bytes).
+
+    ``base`` is the patch base, e.g. ``(0x11, n, 0, 0)`` for a user
+    patch or ``(0x03, 0, 0, 0)`` for the temporary patch; the five
+    blocks are addressed at its first two bytes plus the block offsets
+    ``00 00``, ``10 00``, ``12 00``, ``14 00``, ``16 00``. The Common
+    block carries ``name`` in its first twelve bytes; every other byte
+    is a fixed seven-bit pattern. Each tone starts with its switch and
+    wave group bytes.
+    """
+    name_bytes = name.ljust(12)[:12].encode("ascii")
+    common = name_bytes + bytes(
+        (offset * 7 + 11) % 128 for offset in range(72 - len(name_bytes))
+    )
+    blocks = [common]
+    for index, (switch, wave_group) in enumerate(
+        zip(tone_switches, wave_groups, strict=True)
+    ):
+        tone = bytes((switch, wave_group)) + bytes(
+            (offset * 7 + 11 + (index + 1) * 13) % 128 for offset in range(127)
+        )
+        blocks.append(tone)
+    frames: list[bytes] = []
+    for (offset_first, offset_second), data in zip(
+        ((0x00, 0x00), (0x10, 0x00), (0x12, 0x00), (0x14, 0x00), (0x16, 0x00)),
+        blocks,
+        strict=True,
+    ):
+        frames.append(
+            jv_dt1_frame(
+                (base[0], base[1], offset_first, offset_second), data, device=device
+            )
+        )
+    return frames
 
 
 def xvl_file(

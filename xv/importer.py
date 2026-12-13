@@ -44,16 +44,18 @@ and never modified.
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from vinsynlib import sysex
 
-from xv import layouts, records, smf
+from xv import jv, layouts, records, smf
 
 __all__ = [
     "ImportIssue",
     "ImportSource",
     "ImportedRecord",
+    "jv_summary",
     "read_import",
     "sibling_hint",
 ]
@@ -114,7 +116,15 @@ class ImportIssue:
 
 @dataclass(frozen=True)
 class ImportSource:
-    """What one file held, in source order, with its diagnostics."""
+    """What one file held, in source order, with its diagnostics.
+
+    ``jv_patches`` carries assembled JV-compatible patches found in the file,
+    in completion order, and ``jv_other`` counts the JV areas that were
+    passed over by kind (``"performance"``, ``"rhythm"``, ``"system"``,
+    ``"other"``) with counts greater than zero. Both are empty when the
+    file held no JV material worth reporting: an ``.xvl`` never has JV
+    patches, and JV frames that assemble to nothing leave them empty.
+    """
 
     path: str
     format: str
@@ -131,6 +141,11 @@ class ImportSource:
     #: their meaning is not known (an ``.xvl`` entry's tail). Not an issue:
     #: nothing was refused, but the report says how much was left behind.
     ignored: int = 0
+    #: Assembled JV-compatible patches, carried for a caller that converts them
+    #: through a connected XV-2020; never counted in ``records``.
+    jv_patches: tuple[jv.JvPatch, ...] = ()
+    #: JV areas passed over, by kind, with counts greater than zero.
+    jv_other: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass
@@ -147,34 +162,81 @@ def _frame_location(label: str, ordinal: int) -> str:
 
 def _add_span(tally: _Tally, data: bytes, segment: str | None, label: str) -> None:
     """Walk one byte span once, keeping complete frames and naming the rest."""
-    split = sysex.split_frames_resync(data)
-    if split.skipped:
-        tally.issues.append(
-            ImportIssue(
-                location=label or "stream",
-                category="skipped",
-                detail=(f"{split.skipped} bytes outside any complete F0 ... F7 frame"),
-            )
-        )
-    for ordinal, frame in enumerate(split.frames, start=1):
+    cursor = 0
+    skipped = 0
+    ordinal = 0
+    span_issues: list[ImportIssue] = []
+    while cursor < len(data):
+        start = data.find(b"\xf0", cursor)
+        if start < 0:
+            skipped += len(data) - cursor
+            break
+        skipped += start - cursor
+        end = data.find(b"\xf7", start + 1)
+        following = data.find(b"\xf0", start + 1)
+        ordinal += 1
         location = _frame_location(label, ordinal)
-        if frame.error == sysex.UNTERMINATED_FRAME:
-            tally.issues.append(
-                ImportIssue(
-                    location=location,
-                    category="unterminated",
-                    detail=frame.error,
-                )
+        if end < 0 or (following >= 0 and following < end):
+            span_issues.append(
+                ImportIssue(location, "unterminated", sysex.UNTERMINATED_FRAME)
             )
+            cursor = following if following >= 0 else len(data)
             continue
         tally.inputs.append(
             records.FrameInput(
-                frame=frame.data,
+                frame=data[start : end + 1],
                 location=location,
                 ordinal=ordinal,
                 segment=segment,
             )
         )
+        cursor = end + 1
+    if skipped:
+        tally.issues.append(
+            ImportIssue(
+                location=label or "stream",
+                category="skipped",
+                detail=f"{skipped} bytes outside any F0 ... F7 frame",
+            )
+        )
+    tally.issues.extend(span_issues)
+
+
+def jv_summary(
+    patches: int,
+    other: Sequence[tuple[str, int]],
+    *,
+    variants: Sequence[str] = (),
+) -> str:
+    """One plain sentence for the JV material in a file.
+
+    ``patches`` is a count of assembled JV patches and ``other`` the
+    ``(kind, count)`` pairs from :class:`xv.jv.JvAssembly`. Patches are
+    convertible only through a connected XV-2020, so they are reported
+    here rather than imported; every other JV kind is not convertible.
+    """
+    counts = dict(other)
+    labels = (
+        ("performance", "performance(s)"),
+        ("rhythm", "rhythm set(s)"),
+        ("system", "system block(s)"),
+        ("other", "other JV area(s)"),
+    )
+    not_convertible = ", ".join(
+        f"{counts[kind]} {label}" for kind, label in labels if counts.get(kind, 0)
+    )
+    if patches > 0:
+        variant_text = "/".join(sorted(set(variants))) if variants else "JV"
+        summary = (
+            f"{patches} {variant_text} patch(es), convertible only through a "
+            "connected XV-2020 (rxvcli db-jv-import, or the library's I "
+            "with the write gate armed); not imported here"
+        )
+    else:
+        summary = "no JV patches"
+    if not_convertible:
+        summary += f"; not convertible: {not_convertible}"
+    return summary
 
 
 def _imported(record: records.Record) -> ImportedRecord:
@@ -201,18 +263,46 @@ def _assembled(
     dropped: int = 0,
 ) -> ImportSource:
     """Assemble every frame once and fold the counters into one source."""
-    assembly = records.assemble(tally.inputs)
-    issues = [
-        *tally.issues,
-        *(
+    jv_assembly = jv.assemble(tally.inputs)
+    has_jv = bool(jv_assembly.patches or jv_assembly.other)
+    if has_jv:
+        assembly = records.assemble(tally.inputs, quiet_models=frozenset({"6A"}))
+    else:
+        assembly = records.assemble(tally.inputs)
+    issues: list[ImportIssue] = []
+    if has_jv:
+        issues.append(
             ImportIssue(
-                location=issue.location,
-                category=issue.category,
-                detail=issue.detail,
+                location="file",
+                category="jv",
+                detail=jv_summary(
+                    len(jv_assembly.patches),
+                    jv_assembly.other,
+                    variants=tuple(p.variant for p in jv_assembly.patches),
+                ),
             )
-            for issue in assembly.issues
-        ),
+        )
+    jv_issues = [
+        ImportIssue(
+            location=issue.location,
+            category=f"jv {issue.category}",
+            detail=issue.detail,
+        )
+        for issue in jv_assembly.issues
     ]
+    if has_jv:
+        issues.extend(jv_issues)
+    issues.extend(tally.issues)
+    issues.extend(
+        ImportIssue(
+            location=issue.location,
+            category=issue.category,
+            detail=issue.detail,
+        )
+        for issue in assembly.issues
+    )
+    if not has_jv:
+        issues.extend(jv_issues)
     return ImportSource(
         path=path,
         format=source_format,
@@ -225,6 +315,8 @@ def _assembled(
         native_bodies=native_bodies,
         mixed_bodies=mixed_bodies,
         dropped=dropped,
+        jv_patches=jv_assembly.patches if has_jv else (),
+        jv_other=jv_assembly.other if has_jv else (),
     )
 
 

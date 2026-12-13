@@ -254,6 +254,30 @@ class TestAssemblyIssues:
 
 
 class TestClassification:
+    @pytest.mark.parametrize("length", range(7, 12))
+    def test_short_xv_dt1_is_a_named_issue(self, length):
+        frame = bytes((0xF0, 0x41, 0x10, 0x00, 0x10, 0x12))
+        frame += bytes(length - 7) + b"\xf7"
+        good = frames_for_record("patch", m.user_patch_address(1), seed=8)
+        result = assemble(inputs([frame, *good]))
+        assert result.foreign == 0
+        assert categories(result) == ["malformed"]
+        assert result.issues[0].location == "frame 0"
+        assert f"{length} bytes" in result.issues[0].detail
+        assert "at least 12" in result.issues[0].detail
+        assert "truncated" in result.issues[0].detail
+        assert result.records[0].body == record_for("patch", seed=8)
+
+    def test_short_foreign_frames_remain_foreign(self):
+        frames = [
+            b"\xf0\x7e\x10\x00\x10\x12\xf7",
+            b"\xf0\x41\x10\x00\x10\xf7",
+            b"\x01\x41\x10\x00\x10\x12\xf7",
+        ]
+        result = assemble(inputs(frames))
+        assert result.foreign == len(frames)
+        assert result.issues == ()
+
     def test_a_one_byte_model_is_not_read_as_two(self):
         # The JV-1080's model is 6A and the 12 after it is the command.
         frame = jv_dt1_frame((0x11, 0, 0, 0), bytes(4))

@@ -1124,3 +1124,46 @@ earlier tracks. No MIDI timing is interpreted. Upstream candidate for
 - Cross-model `00 10` compatibility (TODO 15).
 - Capture latency (TODO 16).
 - Gated preset capture by selection (TODO 17).
+
+## §15 — Capture pacing, measured the hard way (2026-12-13)
+
+**What was done.** A full read of the three user banks (`USER` 128,
+`R-USER` 4, `P-USER` 64) against the maintainer's XV-2020, through
+`rxvcli db-capture`, with the default 2 s per-request timeout and no gap
+between requests.
+
+**What happened.** The sweep stalled twice, each time losing the request
+in flight and then -- by design -- abandoning the remainder of that bank:
+
+| attempt | failure | records kept | unattempted |
+| --- | --- | --- | --- |
+| 1 | `USER 099`, last block `30 62 26 00` | 166 | 29 |
+| 2 (retry of 100-128) | `USER 104`, first block `30 67 00 00` | 4 more | 24 |
+
+Both stalls cleared on a retry: slot 99 read correctly on the next
+attempt with a 5 s timeout, and the 24 remainder filled with a 30 ms gap
+after each reply and up to five retries. `R-USER` and `P-USER` never
+failed, which is consistent with the patch bank being the long run rather
+than with a bad address.
+
+**What it means.**
+
+- The recorded timeouts are *not* evidence about one cause. Per the manual
+  a request the unit cannot serve is answered with silence, so a lost
+  answer is indistinguishable from a busy unit, a dropped byte, or a
+  receive-queue overflow. The CLI message says exactly that.
+- Back-to-back RQ1s at full speed are **not reliable enough for a full
+  bank on this unit**. The failure rate seen was roughly one request in
+  every four to five slots' worth of traffic (about 1 in 1,000 requests).
+  This is the concrete reason `CLAUDE.md` calls `SEND_GAP`/`SELECT_GAP`
+  guesses and TODO 16 is still open: the *safe* gap has not been measured,
+  only that 30 ms plus retries worked for 24 slots.
+- `db-restore` refuses a backup with any failure or unattempted slot, so
+  the first, partial sweep could not have been used as the safety net for
+  a restore. That refusal is deliberately strict and was exercised here
+  for real.
+- A capture that abandons a whole bank after one timeout is honest but
+  expensive: the retry cost 25 extra reads. A per-slot retry inside
+  `xv.capture` (with the gap) would be the natural fix; not changed in
+  this wave, and listed in TODO 16.
+

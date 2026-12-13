@@ -306,11 +306,20 @@ makes no conversion.
 
 ## 16. Capture latency
 
-**Status:** open. Blocked on: hardware.
+**Status:** partly answered 2026-12-13 on hardware; still open on the safe
+gap, and on a retry policy.
 
-Per-request latency during a capture sweep is unmeasured. The published
-lower bounds are arithmetic (MIDI at 3,125 B/s plus the 12-byte DT1
-overhead), excluding latency. See `docs/LIBRARY.md`.
+A full read of all three user banks lost one request in the patch bank
+twice: about one lost request per 1,000, roughly every four to five
+slots of traffic, at the default 2 s timeout and with no gap between
+requests. Both stalls cleared on a retry; 30 ms between replies plus up
+to five retries filled the 24 remaining slots. `R-USER` and `P-USER`
+never failed.
+
+What is still open: **the safe gap** (only that 30 ms worked, not that it
+is the minimum), and **a per-slot retry inside `xv.capture`** -- today one
+timeout abandons the rest of the bank, which cost 25 extra reads here.
+Evidence: `docs/RESOLUTION_NOTES.md` §15.
 
 ## 17. Preset capture by selection (gated)
 
@@ -319,3 +328,48 @@ overhead), excluding latency. See `docs/LIBRARY.md`.
 Preset and SRX banks have no parameter-map addresses, so reading them means
 selecting each patch and reading the temporary patch area, which plays the
 instrument. Deferred to its own gated wave; not part of this library.
+
+## 18. Restoring one record into a user slot — `db-restore`
+
+**Status:** done 2026-12-13, untested on hardware. The backup half is
+`db-capture`; together they are the "back up the banks, then write" pair.
+
+`rxvcli db-restore` writes one stored patch or rhythm record into a user
+slot. The order is the fence in `CLAUDE.md`, in the CLI's spelling:
+
+1. the source (`--id` from the library, or `--file` plus `--record`) is
+   parsed and checked **before** a port is opened: exact width, seven-bit,
+   kind matching the destination bank, slot in range;
+2. all three user banks (`USER`, `R-USER`, `P-USER`, 196 slots) are read
+   into a fresh backup file; any failure, cancelling or gate stops the
+   command before the first DT1, and the half-written backup is removed;
+3. the destination is named with the name the backup says it holds now;
+4. blocks are sent in layout order and each is read back and compared;
+   mismatches are reported by block label and the command exits 1.
+
+Open, in the order they should be closed:
+
+- **not run against the XV-2020 yet.** The addresses are the user-map block
+  addresses `xv/restore.py` and `xv/bridge.py` already use for reads, but
+  no write has been observed on hardware. Until one is, the acknowledgement
+  in `docs/LIBRARY.md` stands.
+- **no TUI path.** `XvLibraryScreen.action_send` still refuses. A screen
+  would need the arm-then-fire modal from `CLAUDE.md`, and it must not be
+  one keystroke from the browser.
+- **no performance restore from the library.** `perf-restore` owns that
+  area; `xv.restore.plan` refuses a performance by name rather than adding
+  a second writer.
+- **two block writers.** `XvBridge.write_record_blocks` (patch, rhythm) and
+  `XvBridge.write_performance_blocks` (performance) loop over the same
+  layout table. They are kept apart on purpose for now, so each area has
+  exactly one writer; a later change could make one delegate to the other.
+- **a full backup per restore is slow.** 3,824 requests for one patch
+  write. That is deliberate (the fence asks for a full backup, not one
+  slot), but a `--backup` path that already holds a verified full dump of
+  the same session is not accepted yet.
+
+**Also found while validating the importer against real files:** one
+unreadable container aborts a `db-import` batch. `db-import dir/*.syx
+dir/*.xvl` parses up to the `.xvl` and exits 1 there, so later files are
+never read. Per-file refusal (report it, keep going, exit 1 at the end)
+would match the rest of the importer's damage model. Not changed yet.

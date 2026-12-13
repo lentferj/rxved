@@ -43,6 +43,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import urllib.parse
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -50,8 +51,9 @@ from typing import Any
 
 from vinsynlib import render, syxdb
 
+from xv import banks
 from xv import capture as cap
-from xv import importer, records
+from xv import importer, records, restore
 from xv import syxdb as libdb
 from xv.layouts import KINDS
 
@@ -59,6 +61,7 @@ from rxved import favorites as favmod
 from rxved.syxdblib import SlotNote
 
 __all__ = [
+    "DEVICE_COMMANDS",
     "ISSUE_LIMIT",
     "OFFLINE_COMMANDS",
     "UsageError",
@@ -82,6 +85,10 @@ OFFLINE_COMMANDS: tuple[str, ...] = (
     "db-note",
     "db-dedupe",
 )
+
+#: The ``db-*`` commands that talk to the instrument: one reads it, one
+#: writes a single record back into a user slot.
+DEVICE_COMMANDS: tuple[str, ...] = ("db-capture", "db-restore")
 
 
 class UsageError(ValueError):
@@ -668,6 +675,194 @@ def _cmd_capture(args: argparse.Namespace, device: Any) -> int:
     return 1 if partial else 0
 
 
+# --- restore -----------------------------------------------------------------
+
+
+def _record_name(body: bytes, kind: str) -> str:
+    """A record's own name, or a placeholder that is honest about the gap."""
+    name = str(libdb.CODEC.name(body, kind)).rstrip()
+    return name or "(unnamed)"
+
+
+def _restore_plan(args: argparse.Namespace) -> restore.RestorePlan:
+    """Resolve and validate the one record a restore will write.
+
+    Everything here happens before a port is opened: the source is read,
+    its width and seven-bit-ness are checked, and the destination slot is
+    resolved. A refusal costs a message, not a program change.
+    """
+    cached = getattr(args, "restore_plan", None)
+    if isinstance(cached, restore.RestorePlan):
+        return cached
+    if (args.id is None) == (args.file is None):
+        raise UsageError("choose one source: --id N from the library, or --file PATH")
+    if args.id is not None and args.record is not None:
+        raise UsageError(
+            "--record picks a record inside --file; it has no meaning with --id"
+        )
+    kind = banks.bank(args.bank).kind
+    if args.id is not None:
+        with snapshot_store(args.db) as store:
+            row = _one_id(store, args.id)
+            if row.kind != kind:
+                raise UsageError(
+                    f"library row {row.id} is a {row.kind}; {args.bank} holds "
+                    f"{kind} records"
+                )
+            body = bytes(row.record)
+    else:
+        try:
+            source = importer.read_import(args.file)
+        except (OSError, ValueError) as exc:
+            raise UsageError(str(exc)) from exc
+        matches = [record for record in source.records if record.kind == kind]
+        if args.record is None:
+            if len(matches) != 1:
+                raise UsageError(
+                    f"{args.file} holds {len(matches)} {kind} record(s); "
+                    f"choose one with --record 1-{len(matches)}"
+                )
+            chosen = matches[0]
+        else:
+            if not 1 <= args.record <= len(matches):
+                raise UsageError(
+                    f"--record is 1-{len(matches)} for the {kind} records in "
+                    f"{args.file}"
+                )
+            chosen = matches[args.record - 1]
+        body = chosen.body
+    try:
+        return restore.plan(kind, args.bank, args.slot, body)
+    except (LookupError, ValueError) as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _backup_path(args: argparse.Namespace) -> str:
+    """Where the pre-write backup goes: never the library, never reused."""
+    if args.backup:
+        return os.path.abspath(str(args.backup))
+    target = _target_path(args.db)
+    folder = (
+        tempfile.gettempdir()
+        if target == ":memory:"
+        else os.path.dirname(os.path.abspath(target))
+    )
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return os.path.join(folder, f"rxved-user-banks-{stamp}.db")
+
+
+def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]:
+    """Read all three user banks into ``path`` before anything is written.
+
+    Unconditional and first, as the fence requires: a store that cannot be
+    undone is not one this program performs. An incomplete sweep is a
+    refusal -- not a warning -- because a backup with holes in it would
+    leave the very slots a restore is about to overwrite unprotected.
+    """
+    if os.path.exists(path):
+        raise UsageError(f"{path} already exists; choose a fresh --backup path")
+    selection = cap.selection(cap.CAPTURABLE_BANKS)
+
+    def progress(
+        slot: Any, attempted: int, planned: int, failures: int, unattempted: int
+    ) -> None:
+        line = render.progress(
+            f"backup {slot.bank_id} {slot.number:03d}", attempted, planned
+        )
+        if failures or unattempted:
+            line += f"  failed {failures}, unattempted {unattempted}"
+        print(line, end="", file=sys.stderr, flush=True)
+
+    outcome = cap.capture(device, selection, progress=progress)
+    print("", file=sys.stderr)
+    if outcome.cancelled:
+        raise UsageError(
+            f"backup cancelled after {outcome.attempted}/{outcome.planned} "
+            f"request(s); nothing was written to the instrument",
+            1,
+        )
+    if outcome.failures or outcome.unattempted or not outcome.records:
+        raise UsageError(
+            f"backup incomplete ({len(outcome.failures)} failed, "
+            f"{len(outcome.unattempted)} unattempted); nothing was written "
+            f"to the instrument",
+            1,
+        )
+    store = libdb.store(path)
+    try:
+        try:
+            with store.transaction():
+                for captured in outcome.records:
+                    slot = captured.slot
+                    store.insert_record(
+                        captured.body,
+                        kind=slot.kind,
+                        source_kind="device",
+                        source_path="",
+                        source_slot=slot.number,
+                        source_label=slot.bank_id,
+                    )
+        except (sqlite3.Error, ValueError, KeyError) as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise UsageError(
+                f"backup could not be written to {path}: {exc}", 1
+            ) from exc
+        count = store.count()
+    finally:
+        store.close()
+    return count, outcome
+
+
+def _captured_name(outcome: cap.CaptureOutcome, bank_id: str, slot: int) -> str:
+    """What the destination holds now, from the backup just taken."""
+    for captured in outcome.records:
+        if (captured.slot.bank_id, captured.slot.number) == (bank_id, slot):
+            return repr(_record_name(captured.body, captured.slot.kind))
+    return "its current contents"
+
+
+def _cmd_restore(args: argparse.Namespace, device: Any) -> int:
+    """Write one record into a user slot. **Destructive.**
+
+    The order is the fence: resolve and validate, back up every user bank,
+    name what is about to be replaced, then send block by block and read
+    each one back. A failed backup returns before the first DT1.
+    """
+    if device is None:
+        print("error: restore needs a device (or --demo)", file=sys.stderr)
+        return 1
+    plan = _restore_plan(args)
+    path = _backup_path(args)
+    count, outcome = _backup_user_banks(device, path)
+    previous = _captured_name(outcome, plan.bank_id, plan.slot)
+    name = _record_name(plan.body, plan.kind)
+    print(f"backed up {count} user-bank record(s) to {path}")
+    print(
+        f"overwriting {restore.describe(plan.bank_id, plan.slot)} "
+        f"({previous}) with {name!r}"
+    )
+
+    def progress(done: int, total: int) -> None:
+        print(
+            render.progress("block", done, total), end="", file=sys.stderr, flush=True
+        )
+
+    mismatched = device.write_record_blocks(
+        plan.kind, plan.base, plan.body, on_progress=progress
+    )
+    print("", file=sys.stderr)
+    if mismatched:
+        print(
+            f"WARNING: {len(mismatched)} block(s) did not read back as "
+            f"written: {', '.join(mismatched)}. The backup is at {path}.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"restored {name!r} into {restore.describe(plan.bank_id, plan.slot)}")
+    return 0
+
+
 # --- registration ------------------------------------------------------------
 
 
@@ -747,6 +942,59 @@ def register(sub: Any) -> None:
     )
     sp.set_defaults(handler=_cmd_capture, needs_device=True)
 
+    sp = sub.add_parser(
+        "db-restore",
+        help="write one stored record into a user slot (overwrites it)",
+    )
+    syxdb.add_cli(sp, selection=False, policy=False, dry_run=False)
+    source = sp.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--id",
+        type=int,
+        default=None,
+        metavar="N",
+        help="the library row to write",
+    )
+    source.add_argument(
+        "--file",
+        default=None,
+        metavar="PATH",
+        help="a file to take the record from instead of the library",
+    )
+    sp.add_argument(
+        "--record",
+        type=int,
+        default=None,
+        metavar="N",
+        help="which record of --file to write, 1-based (default: the only one)",
+    )
+    sp.add_argument(
+        "--bank",
+        choices=list(restore.DESTINATION_BANKS),
+        required=True,
+        help="the user bank to overwrite",
+    )
+    sp.add_argument(
+        "--slot",
+        type=int,
+        required=True,
+        metavar="N",
+        help="the 1-based display number to overwrite",
+    )
+    sp.add_argument(
+        "--backup",
+        default=None,
+        metavar="PATH",
+        help="where the full user-bank backup is written "
+        "(default: beside the library, stamped)",
+    )
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm the overwrite; without it nothing is sent",
+    )
+    sp.set_defaults(handler=_cmd_restore, needs_device=True)
+
 
 # --- preflight and dispatch --------------------------------------------------
 
@@ -793,14 +1041,34 @@ def preflight(args: argparse.Namespace) -> None:
         for path in args.file:
             if os.path.isdir(path):
                 raise UsageError(f"{path} is a directory, not a file")
+    elif command == "db-restore":
+        plan = _restore_plan(args)
+        args.restore_plan = plan
+        if not args.yes:
+            raise UsageError(
+                f"this overwrites {restore.describe(plan.bank_id, plan.slot)} "
+                f"with {_record_name(plan.body, plan.kind)!r}; nothing has "
+                f"been sent. Re-run with --yes.",
+                2,
+            )
+        path = _backup_path(args)
+        if os.path.abspath(path) == os.path.abspath(_target_path(args.db)):
+            raise UsageError(
+                f"{path} is the library itself; a backup must be its own file"
+            )
+        if os.path.exists(path):
+            raise UsageError(f"{path} already exists; choose a fresh --backup path")
+        folder = os.path.dirname(path) or "."
+        if not os.path.isdir(folder):
+            raise UsageError(f"{folder} is not a directory")
 
 
 def run(args: argparse.Namespace, device: Any = None) -> int:
     """Dispatch one parsed ``db-*`` command."""
     try:
-        if getattr(args, "needs_device", False):
-            return _cmd_capture(args, device)
         handler = args.handler
+        if getattr(args, "needs_device", False):
+            return int(handler(args, device) or 0)
         return int(handler(args) or 0)
     except sqlite3.Error as exc:
         print(f"error: {exc}", file=sys.stderr)

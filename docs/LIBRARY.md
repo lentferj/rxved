@@ -8,8 +8,10 @@ SPDX-FileCopyrightText: Copyright (C) 2026  rxved contributors
 rxved keeps a **computer-side library** of the XV-2020's own user-memory
 records: patches, rhythm sets and performances. It is built on
 `vinsynlib.syxdb` and the shared library browser, and it is a *library*,
-not a librarian: nothing is sent back to the synth, previewed, selected or
-restored. The only thing it writes is the computer's own database.
+not a librarian: nothing is previewed, selected or auditioned. Its only
+device write is `db-restore`, which puts **one** stored patch or rhythm
+record into a user slot it names, and only after writing a full backup of
+all three user banks to its own file.
 
 See `docs/RESOLUTION_NOTES.md` §14 for the evidence and decisions behind
 the record layouts, and `TODO.md` items 8, 12 and 14-17 for what is still
@@ -22,19 +24,27 @@ The library holds native XV-2020 user-memory records. You can:
 - import soundset files (`.syx`, `.mid`, `.sqs`);
 - capture the `USER`, `R-USER` and `P-USER` banks silently;
 - browse, search and annotate records;
-- find duplicate groups, then merge or erase them.
+- find duplicate groups, then merge or erase them;
+- write one stored patch or rhythm record back into a user slot, from the
+  command line, with the destination backed up first.
 
-It is **not** a hardware librarian. Nothing is sent back or previewed, and
-no sound is selected. rxved's single fenced write path (`StoreScreen`, user
-performance) and its bounded temporary-area writes stay exactly as they
-are. "Read-only" here means **no instrument writes**; import, annotation,
-dedupe and erase do write the computer's library.
+It is **not** a hardware librarian. Nothing is previewed, no sound is
+selected, and the TUI has no send path at all: `s`, preview and the write
+gate stay refused on the library screen. `db-restore` is the one device
+write this wave adds, and it is fenced the way `perf-store` is: a full
+user-bank backup is written and read back first (an incomplete backup is
+a refusal, not a warning), the destination is named with the contents it
+is about to lose, `--yes` is required, and every block is read back and
+compared afterwards. A performance is not restorable this way -- it has
+one writer already (`perf-restore`), and one writer per area is what keeps
+the fence auditable.
 
-Excluded from this wave: send/restore/audition/preview or any write to user
-patch, rhythm or temporary areas; preset and SRX "capture"; Roland XV
-Librarian (`.xvl`) and `SVD` containers; JV-1080/2080-format data (model
-`6A`) and other model IDs such as `00 6B`; splitting or reassembling one
-block across several DT1 frames; export, bank building and dependency
+Excluded from this wave: preview, audition or auto-play; sending from the
+TUI; restoring a performance from the library; any write to the temporary
+areas as a form of storage; preset and SRX "capture"; Roland XV Librarian
+(`.xvl`) and `SVD` containers; JV-1080/2080-format data (model `6A`) and
+other model IDs such as `00 6B`; splitting or reassembling one block
+across several DT1 frames; export, bank building and dependency
 relocation; a new SQLite schema.
 
 ## The three kinds

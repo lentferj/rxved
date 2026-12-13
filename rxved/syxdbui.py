@@ -23,9 +23,11 @@ are the shared screen's. This subclass adds only rxved's two entry points
 -- a file picker that hands rows back through the public ``stage_import``
 seam, and a capture action that asks the application to run the silent
 device sweep in a worker -- plus plain refusals for the hardware features
-this library does not offer. Nothing here sends to, previews on, or
-restores hardware, and the write-gate key arms nothing: this library has
-no write path.
+this screen does not offer. Nothing here sends to, previews on, or
+restores hardware, and the write-gate key arms nothing: this screen has
+no write path. The program has exactly one, and it is not in the TUI:
+``rxvcli db-restore`` writes one record into a user slot, after backing
+the three user banks up.
 
 The capture source is a
 :class:`~rxved.syxdblib.StagedCaptureSource`: by the time the shared
@@ -99,8 +101,10 @@ class XvLibraryScreen(LibraryScreen):
 
     def _unavailable(self, what: str) -> None:
         self.say(
-            f"{what} is not offered here: this library has no write path "
-            f"and never writes to, previews on, or restores hardware",
+            f"{what} is not offered here: this screen has no write path "
+            f"and never writes to, previews on, or restores hardware. "
+            f"`rxvcli db-restore` writes one record, after backing the "
+            f"user banks up.",
             refused=True,
         )
 
@@ -118,7 +122,7 @@ class XvLibraryScreen(LibraryScreen):
 
     def action_toggle_write_gate(self) -> None:
         self.say(
-            "the write gate is not offered here: this library has no write path",
+            "the write gate is not offered here: this screen has no write path",
             refused=True,
         )
 

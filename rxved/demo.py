@@ -157,6 +157,11 @@ class DemoBridge:
         self._closed = False
         #: Record reads performed against this fake, as ``(kind, base)``.
         self.record_reads: List[tuple] = []
+        #: Record writes performed against this fake, as ``(kind, base)``,
+        #: and the bodies they left behind. A demo restore therefore reads
+        #: back what it wrote, exactly as the unit would.
+        self.record_writes: List[tuple] = []
+        self._records: Dict[tuple, bytes] = {}
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -419,6 +424,9 @@ class DemoBridge:
             raise ValueError(f"unknown record kind: {kind!r}")
         self.record_reads.append((kind, tuple(base)))
         self._tick()
+        stored = self._records.get((kind, tuple(base)))
+        if stored is not None:
+            return bytes(stored)
         layout = layouts.LAYOUTS[kind]
         out = bytearray()
         for block_index, block in enumerate(layout.blocks):
@@ -441,6 +449,23 @@ class DemoBridge:
             tail = bytes((seed + i) & 0x7F for i in range(block.size - len(head)))
             return head + tail
         return bytes((seed + i) & 0x7F for i in range(block.size))
+
+    def write_record_blocks(
+        self, kind, base, body, *, on_progress=None, verify=True, timeout=None
+    ):
+        """Keep a written record, so a demo restore reads back what it sent."""
+        from xv.records import validate_record
+
+        if kind not in layouts.LAYOUTS:
+            raise ValueError(f"unknown record kind: {kind!r}")
+        self._records[(kind, tuple(base))] = validate_record(bytes(body), kind)
+        self.record_writes.append((kind, tuple(base)))
+        self._tick()
+        layout = layouts.LAYOUTS[kind]
+        if on_progress is not None:
+            for i in range(1, len(layout.blocks) + 1):
+                on_progress(i, len(layout.blocks))
+        return []
 
     def write_performance_blocks(
         self, base, blocks, *, on_progress=None, verify=True, timeout=None

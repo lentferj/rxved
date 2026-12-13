@@ -177,7 +177,7 @@ class TestCapabilityRefusals:
                     text = str(status.render())
                     assert "not offered" in text or "no write path" in text, (key, text)
                     if key == "w":
-                        assert "this library has no write path" in text
+                        assert "this screen has no write path" in text
                     assert app.screen is screen
                 # No view/auto state was persisted, and nothing was
                 # stored: the toggles the refusals replaced stay off.

@@ -1131,7 +1131,9 @@ def _db_command(bridge, args) -> int:
 
 # The db commands are dispatched by rxved.dbcli, but still go through this
 # one table so the parser and the dispatch table cannot disagree.
-_COMMANDS.update(dict.fromkeys((*dbcli.OFFLINE_COMMANDS, "db-capture"), _db_command))
+_COMMANDS.update(
+    dict.fromkeys((*dbcli.OFFLINE_COMMANDS, *dbcli.DEVICE_COMMANDS), _db_command)
+)
 
 #: Commands that construct no bridge and open no port. `ports` is here too:
 #: it enumerates, which needs the MIDI backend but not the synth, and it is

@@ -78,6 +78,7 @@ from vinsynlib import midi
 from xv import banks
 from xv import layouts
 from xv import messages as m
+from xv import records
 
 #: Local settings, gitignored. Re-exported here so ``xv.bridge`` keeps its
 #: old API: ``from xv import bridge as b; b.load_channel(...)`` still works.
@@ -1695,6 +1696,77 @@ class XvBridge:
                 )
             out.extend(data)
         return bytes(out)
+
+    #: The record kinds ``write_record_blocks`` sends, and the only areas it
+    #: accepts. Performances are absent on purpose: user performances have
+    #: one writer already (``write_performance_blocks``), and a second one
+    #: would make the fence harder to audit than it is worth.
+    WRITABLE_RECORD_KINDS = ("patch", "rhythm")
+    WRITABLE_RECORD_BANKS = ("USER", "R-USER")
+
+    def write_record_blocks(
+        self,
+        kind: str,
+        base: Sequence[int],
+        body: bytes,
+        *,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        verify: bool = True,
+        timeout: Optional[float] = None,
+    ) -> List[str]:
+        """Write one whole patch or rhythm record into a user slot.
+
+        **Destructive.** Written to a user slot it replaces whatever was
+        stored there, and no power cycle brings it back. Callers are
+        expected to have written a backup of the user banks first;
+        ``rxvcli db-restore`` does that unconditionally and refuses to send
+        anything if it cannot.
+
+        Returns the labels of blocks that did **not** read back identical.
+        Verification is per block and by comparison, never by trusting the
+        send: DT1 is unacknowledged, so a read-back is the only evidence a
+        write landed.
+
+        Refused outright: a kind with another writer (a performance), and
+        any base that is not an exact record base of a user bank -- the
+        temporary areas are the edit buffer, not storage. Both are checked
+        before the first byte is sent, because a DT1 to a wrong address in
+        a Roland map does not fail, it writes something else.
+        """
+        if kind not in self.WRITABLE_RECORD_KINDS:
+            raise ValueError(
+                f"refusing to write {kind!r}: this writer sends "
+                + " and ".join(self.WRITABLE_RECORD_KINDS)
+                + " records only; a performance has its own writer"
+            )
+        if len(base) != 4:
+            raise ValueError(f"a record base is four address bytes, not {len(base)}")
+        record_base: layouts.Address = (base[0], base[1], base[2], base[3])
+        layout = layouts.LAYOUTS[kind]
+        area = layouts.area_for(record_base, kind)
+        if area is None or area.bank_id not in self.WRITABLE_RECORD_BANKS:
+            raise ValueError(
+                f"refusing to write {kind} at "
+                f"{'.'.join(f'{b:02X}' for b in record_base)}: not a user-bank "
+                f"record base"
+            )
+        data = records.validate_record(body, kind)
+        mismatched: List[str] = []
+        total = len(layout.blocks)
+        offset = 0
+        for index, block in enumerate(layout.blocks, start=1):
+            payload = data[offset : offset + block.size]
+            offset += block.size
+            address = m.address_add(record_base, block.offset)
+            self._send(m.dt1(address, payload, device=self.device_id))
+            time.sleep(SEND_GAP)
+            if verify:
+                back = self.request(address, block.size, timeout=timeout)
+                if bytes(back) != payload:
+                    mismatched.append(block.label)
+            if on_progress is not None:
+                on_progress(index, total)
+        return mismatched
 
     def write_performance_blocks(
         self,

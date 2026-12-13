@@ -111,6 +111,6 @@ def failure_pairs(outcome: Any) -> list[tuple[int, str]]:
     plain ``(slot, sentence)`` pairs instead.
     """
     return [
-        (int(failure.slot.index), str(failure.reason))
+        (int(failure.slot.number), str(failure.reason))
         for failure in getattr(outcome, "failures", ())
     ]

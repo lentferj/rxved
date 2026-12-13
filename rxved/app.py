@@ -2846,7 +2846,11 @@ class RxvedApp(App):
         self._library_selection = selection
         self._library_screen = screen
         self.push_screen(screen, self._library_closed)
-        self.notify_status(f"library: {count} record(s); capture reads {bank_id}")
+        if bank_id in ("USER", "R-USER", "P-USER"):
+            capture_message = f"capture reads {bank_id}"
+        else:
+            capture_message = "capture is unavailable for this bank"
+        self.notify_status(f"library: {count} record(s); {capture_message}")
 
     def _library_closed(self, _result: Any = None) -> None:
         self._library_screen = None

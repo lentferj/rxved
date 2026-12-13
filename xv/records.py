@@ -236,7 +236,7 @@ def _format(address: Address) -> str:
 #: The largest block offset of each kind, as a flattened base-128 value:
 #: how far past its record base a block address in that area can reach.
 _MAX_OFFSET: dict[str, int] = {
-    kind: max(_flatten(block.offset) for block in layout.blocks)
+    kind: max(_flatten(block.offset) + block.size - 1 for block in layout.blocks)
     for kind, layout in LAYOUTS.items()
 }
 

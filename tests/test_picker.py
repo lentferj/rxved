@@ -126,6 +126,28 @@ class TestThePicker:
             await pilot.press("down", "enter")
         assert app.result == os.path.abspath(tree / "beta.sqs")
 
+    async def test_markup_in_names_and_filters_is_shown_literally(
+        self, tree: Path
+    ) -> None:
+        awkward = tree / "dump [bold]A.syx"
+        awkward.write_bytes(b"\xf0invented\xf7")
+        app = Host(str(tree))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, FilePickerScreen)
+            table = screen.query_one("#picker-rows", DataTable)
+            labels = [str(table.get_row_at(i)[0]) for i in range(table.row_count)]
+            # DataTable stores the escaped markup source; Rich renders the
+            # brackets literally instead of interpreting them.
+            assert r"dump \[bold]A.syx" in labels
+            screen._filter = "[bold]"
+            screen._refill()
+            assert app.is_running
+            assert screen._filter == "[bold]"
+            await pilot.press("escape")
+        assert app.result is None
+
     async def test_q_with_no_filter_cancels(self, tree: Path) -> None:
         app = Host(str(tree))
         async with app.run_test() as pilot:

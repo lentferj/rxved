@@ -49,6 +49,7 @@ from textual.containers import Vertical
 from textual.events import Key
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Label, Static
+from vinsynlib.ui.library import markup_escape
 
 __all__ = ["FilePickerScreen"]
 
@@ -122,9 +123,7 @@ class FilePickerScreen(ModalScreen[str | None]):
         """``(name, is_directory)`` for the current directory."""
         try:
             with os.scandir(self._cwd) as scan:
-                entries = [
-                    (entry.name, entry.is_dir(follow_symlinks=False)) for entry in scan
-                ]
+                entries = [(entry.name, entry.is_dir()) for entry in scan]
         except OSError as exc:
             self._status = f"cannot read {self._cwd}: {exc}"
             return []
@@ -161,15 +160,17 @@ class FilePickerScreen(ModalScreen[str | None]):
         table.clear(columns=False)
         for name, is_dir in rows:
             label = f"{name}/" if is_dir else name
-            table.add_row(label, key=f"{int(is_dir)}:{name}")
+            table.add_row(markup_escape(label), key=f"{int(is_dir)}:{name}")
         if rows:
             table.move_cursor(row=0)
-        title = self._cwd
+        title = markup_escape(self._cwd)
         if self._filter:
-            title += f"  [dim]filter: {self._filter}[/dim]"
+            title += f"  [dim]filter: {markup_escape(self._filter)}[/dim]"
         self.query_one("#picker-title", Label).update(title)
         self.query_one("#picker-status", Static).update(
-            self._status or "enter choose · ⌫ up · home start · esc cancel"
+            markup_escape(
+                self._status or "enter choose · ⌫ up · home start · esc cancel"
+            )
         )
 
     # --- keys ---------------------------------------------------------------

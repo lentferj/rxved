@@ -116,7 +116,7 @@ class TestTheStagedSource:
 
 @dataclass(frozen=True)
 class _Slot:
-    index: int
+    number: int
 
 
 @dataclass(frozen=True)
@@ -133,8 +133,8 @@ class _Outcome:
 def test_failure_pairs_flatten_the_outcome() -> None:
     outcome = _Outcome(
         [
-            _Failure(_Slot(index=3), "checksum"),
-            _Failure(_Slot(index=7), "no reply"),
+            _Failure(_Slot(number=3), "checksum"),
+            _Failure(_Slot(number=7), "no reply"),
         ]
     )
     assert failure_pairs(outcome) == [(3, "checksum"), (7, "no reply")]

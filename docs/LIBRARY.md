@@ -8,10 +8,12 @@ SPDX-FileCopyrightText: Copyright (C) 2026  rxved contributors
 rxved keeps a **computer-side library** of the XV-2020's own user-memory
 records: patches, rhythm sets and performances. It is built on
 `vinsynlib.syxdb` and the shared library browser, and it is a *library*,
-not a librarian: nothing is previewed, selected or auditioned. Its only
-device write is `db-restore`, which puts **one** stored patch or rhythm
-record into a user slot it names, and only after writing a full backup of
-all three user banks to its own file.
+not a librarian: nothing is selected, and nothing is written to stored
+user memory except by `db-restore`, which puts **one** stored patch or
+rhythm record into a user slot it names, and only after writing a full
+backup of all three user banks to its own file. A pre-listen loads the
+**temporary patch area** -- the edit buffer, discarded at power-off -- and
+nothing else.
 
 See `docs/RESOLUTION_NOTES.md` §14 for the evidence and decisions behind
 the record layouts, and `TODO.md` items 8, 12 and 14-17 for what is still
@@ -29,12 +31,17 @@ The library holds native XV-2020 user-memory records. You can:
   20 ms pace;
 - browse, search and annotate records;
 - find duplicate groups, then merge or erase them;
+- pre-listen a stored patch: `w` arms, `l` loads it into the temporary
+  patch area (the edit buffer), every block is read back, and `p` plays a
+  short phrase so it can be heard;
 - write one stored patch or rhythm record back into a user slot, from the
   command line, with the destination backed up first.
 
-It is **not** a hardware librarian. Nothing is previewed, no sound is
-selected, and the TUI has no send path at all: `s`, preview and the write
-gate stay refused on the library screen. `db-restore` is the one device
+It is **not** a hardware librarian. No sound is selected by the library,
+and the TUI has no send path: `i` and `a` stay refused on the library
+screen. A pre-listen is the one device write the TUI offers, and it is
+bounded: the edit buffer, gated by `w`, verified block by block, and
+replaced again by the next preview or power cycle. `db-restore` is the one device
 write this wave adds, and it is fenced the way `perf-store` is: a full
 user-bank backup is written and read back first (an incomplete backup is
 a refusal, not a warning), the destination is named with the contents it
@@ -43,8 +50,11 @@ compared afterwards. A performance is not restorable this way -- it has
 one writer already (`perf-restore`), and one writer per area is what keeps
 the fence auditable.
 
-Excluded from this wave: preview, audition or auto-play; sending from the
-TUI; restoring a performance from the library; any write to the temporary
+Excluded from this wave: auto-preview on cursor moves (it would have to
+send from the main thread), auditioning a rhythm set or a performance (no
+temporary area exists for either), restoring the edit buffer a preview
+replaced, sending from the TUI; restoring a performance from the
+library; any write to the temporary
 areas as a form of storage; preset and SRX "capture"; Roland XV Librarian
 (`.xvl`) and `SVD` containers; JV-1080/2080-format data (model `6A`) and
 other model IDs such as `00 6B`; splitting or reassembling one block

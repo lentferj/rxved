@@ -54,6 +54,13 @@ xv/bridge.py
     k2kremote  Copyright (C) 2026  k2kremote contributors
     mpc2emu    Copyright (C) 2025-2026  mpc2emu contributors
 
+rxved/library_preview.py
+  The preview seam -- a gated load into a non-store buffer, a read-back
+  verdict and an optional audition -- follows the author's sibling
+  project, GPL-2.0-or-later:
+
+    tg500ed    Copyright (C) 2026  tg500ed contributors
+
 xv/config.py, rxved/favorites.py, the legend widget and the parser
   These were copies of code that now lives in vinsynlib, the shared base of
   this family of terminal instrument browsers -- see README.md "Development

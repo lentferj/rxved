@@ -395,3 +395,32 @@ batch -- `db-import dir/*.syx dir/*.xvl` stopped at the `.xvl`, so later
 files were never read. The refusal is now per file: the file is named,
 the rest of the batch is imported, and the exit code is 1. Found by
 running `db-import` over a directory that mixed `.syx` and `.xvl`.
+
+## 19. Pre-listening a library record
+
+**Status:** done 2026-12-13 in the TUI, **untested on hardware**. Modelled
+on `tg500ed`'s preview seam (gated load into the non-store buffer, read-back
+verdict, optional audition).
+
+The library screen's `w` arms previews, `l` loads the highlighted patch
+into the temporary patch area (`1F 00 00 00`, the edit buffer) and reads
+every block back, and `p` auditions a short phrase. A locked gate sends
+nothing. `visible-refusals`: `i` (send) and `a` (auto-preview) stay
+refused.
+
+Open, in order:
+
+- **not run against the unit.** The temporary patch area is where the
+  multi-mode screen already writes, and the block writer is the one
+  `db-restore` proved, but a whole-record load has not been observed.
+- **no restore of the buffer it replaced.** The load overwrites unsaved
+  edits, exactly as `tg500ed`'s preview does. Reading the buffer first and
+  offering to put it back is the honest fix if that matters.
+- **no rhythm or performance preview.** Neither has a temporary area in
+  this unit's map, so `xv.preview.plan` refuses them by name. A rhythm
+  set could only be previewed by borrowing a user slot, which is a stored
+  write and belongs behind the arm-then-fire fence, not behind `w`.
+- **auto-preview stays off.** A cursor move would have to send from the
+  main thread; the worker seam would need to debounce and cancel first.
+- **the audition is fixed.** One C major arpeggio, no note choice, no
+  channel selection in the UI: it plays the bridge's channel.

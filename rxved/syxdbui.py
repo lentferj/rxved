@@ -22,12 +22,12 @@ Browsing, search, annotations, duplicate policy, dedupe, erase and close
 are the shared screen's. This subclass adds only rxved's two entry points
 -- a file picker that hands rows back through the public ``stage_import``
 seam, and a capture action that asks the application to run the silent
-device sweep in a worker -- plus plain refusals for the hardware features
-this screen does not offer. Nothing here sends to, previews on, or
-restores hardware, and the write-gate key arms nothing: this screen has
-no write path. The program has exactly one, and it is not in the TUI:
-``rxvcli db-restore`` writes one record into a user slot, after backing
-the three user banks up.
+device sweep in a worker -- plus a preview that asks it to run the
+edit-buffer load in one too. Nothing here writes a stored slot or
+restores user memory, and the write-gate key arms previews only: the
+temporary patch area, which a power cycle discards. The program's one
+stored write stays in the CLI, ``rxvcli db-restore``, which backs the
+three user banks up first.
 
 The capture source is a
 :class:`~rxved.syxdblib.StagedCaptureSource`: by the time the shared
@@ -111,20 +111,47 @@ class XvLibraryScreen(LibraryScreen):
     def action_send(self) -> None:
         self._unavailable("sending a record to the unit")
 
-    def action_preview(self) -> None:
-        self._unavailable("previewing a record")
-
     def action_toggle_auto_preview(self) -> None:
-        self._unavailable("auto-preview")
-
-    def action_toggle_auto_play(self) -> None:
-        self._unavailable("auto-play")
-
-    def action_toggle_write_gate(self) -> None:
+        # A cursor move would have to send from the main thread, and this
+        # library's rule is that only a worker touches MIDI.
         self.say(
-            "the write gate is not offered here: this screen has no write path",
+            "auto-preview is not offered: a cursor move would send from "
+            "the main thread. Arm the gate (w) and press l to preview.",
             refused=True,
         )
+
+    # --- preview ------------------------------------------------------------
+
+    def action_preview(self) -> None:
+        """Ask the application to load the highlighted record, in a worker."""
+        app: Any = self.app
+        request = getattr(app, "request_library_preview", None)
+        if request is None:
+            self.say(
+                "preview needs the rxved application, not a bare screen",
+                refused=True,
+            )
+            return
+        request(self)
+
+    def preview_source(self) -> tuple[bytes, str] | None:
+        """The highlighted row's bytes and kind, or ``None`` when empty."""
+        record = self._cursor_record()
+        if record is None:
+            return None
+        return bytes(record.record), str(record.kind)
+
+    def preview_refusal(self) -> str | None:
+        """The gate's refusal, or ``None`` when a preview may start."""
+        return self._write_gate_refusal()
+
+    def play_after_load(self) -> bool:
+        """Whether the shared screen's auto-play toggle is on."""
+        return bool(self._auto_play)
+
+    def show_preview_result(self, result: Any) -> None:
+        """Render a verdict the worker produced, on the main thread."""
+        self._say_preview_result(result)
 
     # --- file import --------------------------------------------------------
 

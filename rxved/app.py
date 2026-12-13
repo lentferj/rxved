@@ -78,6 +78,7 @@ from rxved import favorites as favorites_module
 from rxved import livenames
 from rxved.favorites import rating_cell
 from rxved.library_capture import CaptureProgressScreen
+from rxved.library_preview import PreviewGate, XvLibraryPreviewer
 from rxved.scan import ScanOfferScreen, ScanScreen
 from rxved.syxdblib import SlotNote, StagedCaptureSource
 from rxved.syxdbui import XvLibraryScreen
@@ -346,6 +347,10 @@ class RxvedApp(App):
         self._library_screen: Optional[XvLibraryScreen] = None
         self._library_source: Optional[StagedCaptureSource] = None
         self._library_selection: Optional[Tuple[banks.Slot, ...]] = None
+        #: The preview arm and its adapter, both created per opening and
+        #: discarded on close so an arm cannot outlive its screen.
+        self._library_gate: Optional[PreviewGate] = None
+        self._library_previewer: Optional[XvLibraryPreviewer] = None
         #: Whether the favourites store was named explicitly. A demo run
         #: with only the default store must not copy real annotations.
         self._favorites_explicit = favorites_explicit
@@ -2832,10 +2837,14 @@ class RxvedApp(App):
             self.notify_status(f"library: {exc}", refused=True)
             return
         source = StagedCaptureSource(bank_id)
+        gate = PreviewGate()
+        previewer = XvLibraryPreviewer(self.bridge, gate)
         screen = XvLibraryScreen(
             store,
             favorites=favorites_module,
             capture_source=source,
+            write_gate=gate,
+            previewer=previewer,
             ui_state_settings=_xv_settings,
             ui_state_path=self._config_path,
             import_settings=_xv_settings,
@@ -2845,6 +2854,8 @@ class RxvedApp(App):
         self._library_source = source
         self._library_selection = selection
         self._library_screen = screen
+        self._library_gate = gate
+        self._library_previewer = previewer
         self.push_screen(screen, self._library_closed)
         if bank_id in ("USER", "R-USER", "P-USER"):
             capture_message = f"capture reads {bank_id}"
@@ -2853,9 +2864,13 @@ class RxvedApp(App):
         self.notify_status(f"library: {count} record(s); {capture_message}")
 
     def _library_closed(self, _result: Any = None) -> None:
+        if self._library_gate is not None:
+            self._library_gate.lock()
         self._library_screen = None
         self._library_source = None
         self._library_selection = None
+        self._library_gate = None
+        self._library_previewer = None
 
     def _snapshot_notes(self) -> Dict[Tuple[str, int], SlotNote]:
         """Copy the slot annotations now, on the main thread."""
@@ -2888,6 +2903,58 @@ class RxvedApp(App):
             return
         with contextlib.suppress(Exception):
             say(message, refused=refused)
+
+    def request_library_preview(self, screen: XvLibraryScreen) -> None:
+        """Load the highlighted record into the edit buffer, in a worker.
+
+        The gate is checked here so a locked preview costs a message rather
+        than a worker; the adapter checks it again in the worker, because a
+        gate that moves between the two is exactly what an arm must not do.
+        """
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal = screen.preview_refusal()
+        if refusal is not None:
+            self._say_on(screen, f"preview: {refusal}", refused=True)
+            return
+        source = screen.preview_source()
+        if source is None:
+            self._say_on(screen, "no record selected", refused=True)
+            return
+        previewer = self._library_previewer
+        if previewer is None:
+            self._say_on(screen, "preview: no previewer wired", refused=True)
+            return
+        play = screen.play_after_load()
+        self._busy = True
+        self._library_preview_worker(screen, previewer, source[0], source[1], play)
+
+    @work(thread=True)
+    def _library_preview_worker(
+        self,
+        screen: XvLibraryScreen,
+        previewer: XvLibraryPreviewer,
+        record: bytes,
+        kind: str,
+        play: bool,
+    ) -> None:
+        """**MIDI only.** The verdict is rendered on the main thread."""
+        from vinsynlib.ui.library import PREVIEW_FAILED, PreviewResult
+
+        try:
+            result = previewer.preview(record, kind, play=play)
+        except _BRIDGE_ERRORS as exc:
+            result = PreviewResult(PREVIEW_FAILED, str(exc) or exc.__class__.__name__)
+        self.call_from_thread(self._finish_library_preview, screen, result)
+
+    def _finish_library_preview(self, screen: XvLibraryScreen, result: Any) -> None:
+        self._busy = False
+        if self._library_screen is screen:
+            screen.show_preview_result(result)
 
     def request_library_capture(self, screen: XvLibraryScreen) -> None:
         """Start a silent sweep of the frozen bank in a worker."""
@@ -3237,9 +3304,10 @@ Keys
                  twice; favourites, ratings, tags and notes are untouched.
   x              probe for a fitted SRX card
   L              sysex library: import, capture and annotate the bank
-                 selected in the left pane. Import and silent capture
-                 only -- nothing is sent back to the synth, and nothing
-                 is previewed or selected.
+                 selected in the left pane. w arms previews, l loads the
+                 highlighted patch into the edit buffer (verified, never
+                 stored), p auditions it. Nothing is sent to a stored
+                 slot; `rxvcli db-restore` is that write.
   i              device identity     ?  this screen     q  quit
 
 Names in bold were read from the synth. A trailing * means the synth

@@ -162,6 +162,8 @@ class DemoBridge:
         #: back what it wrote, exactly as the unit would.
         self.record_writes: List[tuple] = []
         self._records: Dict[tuple, bytes] = {}
+        #: Notes a preview auditioned, as ``(channel, phrase)``.
+        self.notes_played: List[tuple] = []
 
     # --- lifecycle ----------------------------------------------------------
 
@@ -450,10 +452,29 @@ class DemoBridge:
             return head + tail
         return bytes((seed + i) & 0x7F for i in range(block.size))
 
+    #: The same phrase the real bridge plays, so demo output matches.
+    AUDITION_NOTES = (60, 64, 67, 72)
+
     def pace(self, gap: float) -> None:
         """The fake has no wire, so a pace is accepted and does nothing."""
         if float(gap) < 0:
             raise ValueError(f"a gap is zero or more seconds, not {gap!r}")
+
+    def load_temporary_patch(self, body, *, verify=True, timeout=None):
+        """Load a patch into the fake's edit buffer; nothing is stored."""
+        from xv.records import validate_record
+
+        data = validate_record(bytes(body), "patch")
+        self._records[("patch", m.temporary_patch_address())] = data
+        self.record_writes.append(("patch", m.temporary_patch_address()))
+        self._tick()
+        return []
+
+    def audition(self, *, channel=0, notes=None, velocity=None):
+        """Record the notes a preview would sound; the fake has no wire."""
+        phrase = self.AUDITION_NOTES if notes is None else tuple(notes)
+        self.notes_played.append((int(channel), tuple(phrase)))
+        self._tick()
 
     def write_record_blocks(
         self, kind, base, body, *, on_progress=None, verify=True, timeout=None

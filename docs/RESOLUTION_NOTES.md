@@ -1252,3 +1252,37 @@ block:
   owns them.
 - The cause of the 20 ms stall in §15 is still unknown; `--gap 0.1` is a
   workaround that held for five runs, not an explanation.
+
+## §17 — Pre-listening a record (2026-12-13)
+
+**What a preview is.** One stored patch is loaded into the **temporary
+patch area** (`1F 00 00 00`) -- the edit buffer, the same place the XV-2020
+Editor writes a parameter and the place the multi-mode screen already
+writes six. Every block is then read back and compared. Nothing stored is
+written, and a power cycle discards the buffer.
+
+**Where the shape comes from.** `tg500ed`'s `Tg500LibraryPreviewer`
+(`tg500ed/screens/library_send.py`): a gated load into a non-store buffer,
+a read-back verdict (verified / mismatch / refused / failed), an audition
+only when the caller asks for it, and a gate that starts locked. The
+shared `vinsynlib.ui.library` already defines that seam, so rxved supplies
+an adapter rather than a screen.
+
+**Where rxved differs.**
+
+- The carrier is DT1 to the temporary patch address, not a bulk dump to a
+  memory type; the XV-2020 map has no "edit buffer" memory type.
+- A rhythm set and a performance are **refused**: this unit publishes no
+  temporary area for either, and inventing one would write something that
+  is heard as a different kind of thing.
+- The load is not snapshotted. The buffer's previous contents are gone
+  after a preview, which is also true of `tg500ed`'s preview; it is stated
+  rather than avoided.
+- The audition is the same idea -- a short phrase with note-offs and All
+  Notes Off in a `finally` -- but its notes and velocity are the bridge's
+  own constants, not a UI setting.
+
+**What is not established on hardware.** Nothing in this section has been
+run against the unit. The addresses are the ones the multi-mode screen
+already writes and the record block table is the one `db-restore` used for
+five verified writes, but "the parts are proven" is not "the whole is".

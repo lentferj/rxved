@@ -160,7 +160,7 @@ class TestOwnership:
 
 
 class TestCapabilityRefusals:
-    async def test_hardware_keys_refuse_and_persist_nothing(
+    async def test_send_and_auto_preview_refuse_and_persist_nothing(
         self, tmp_path: Path
     ) -> None:
         config_path = tmp_path / "config.toml"
@@ -171,14 +171,16 @@ class TestCapabilityRefusals:
                 assert app._library_store is not None
                 before = config_path.read_text() if config_path.exists() else None
                 status = screen.query_one("#library-status", Static)
-                for key in ("i", "l", "a", "p", "w"):
+                for key in ("i", "a"):
                     await pilot.press(key)
                     await pilot.pause()
                     text = str(status.render())
                     assert "not offered" in text or "no write path" in text, (key, text)
-                    if key == "w":
-                        assert "this screen has no write path" in text
                     assert app.screen is screen
+                # `l` with the gate locked is a refusal, not a load.
+                await pilot.press("l")
+                await pilot.pause()
+                assert "write gate is locked" in str(status.render())
                 # No view/auto state was persisted, and nothing was
                 # stored: the toggles the refusals replaced stay off.
                 assert not screen._auto_preview

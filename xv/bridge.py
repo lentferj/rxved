@@ -78,6 +78,7 @@ from vinsynlib import midi
 from xv import banks
 from xv import layouts
 from xv import messages as m
+from xv import preview
 from xv import records
 
 #: Local settings, gitignored. Re-exported here so ``xv.bridge`` keeps its
@@ -1786,6 +1787,74 @@ class XvBridge:
             if on_progress is not None:
                 on_progress(index, total)
         return mismatched
+
+    #: The phrase a preview plays when auto-play is armed: a C major
+    #: arpeggio. Held long enough that the unit sounds the note -- without
+    #: the hold, the note-off follows the note-on in the same instant.
+    AUDITION_NOTES = (60, 64, 67, 72)
+    AUDITION_VELOCITY = 96
+    AUDITION_HOLD = 0.15
+    AUDITION_GAP = 0.02
+
+    def load_temporary_patch(
+        self,
+        body: bytes,
+        *,
+        verify: bool = True,
+        timeout: Optional[float] = None,
+    ) -> List[str]:
+        """Write one patch into the temporary patch area, for a listen.
+
+        Bounded by construction: the temporary patch is the edit buffer,
+        which a power cycle discards. Nothing stored is touched, so this is
+        not a fence operation -- but it *does* replace whatever unsaved
+        edits the buffer held, which is why the caller must have the write
+        gate armed and say what it loaded.
+
+        Returns the labels of blocks that did **not** read back identical,
+        the same evidence rule as every other write: DT1 is unacknowledged.
+        """
+        plan = preview.plan("patch", body)
+        layout = layouts.LAYOUTS["patch"]
+        mismatched: List[str] = []
+        for block, (address, payload) in zip(layout.blocks, plan.blocks()):
+            self._send(m.dt1(address, payload, device=self.device_id))
+            time.sleep(SEND_GAP)
+            if verify:
+                back = self.request(address, len(payload), timeout=timeout)
+                if bytes(back) != payload:
+                    mismatched.append(block.label)
+        return mismatched
+
+    def audition(
+        self,
+        *,
+        channel: int = 0,
+        notes: Optional[Sequence[int]] = None,
+        velocity: Optional[int] = None,
+    ) -> None:
+        """Play a short phrase so a loaded preview is audible.
+
+        Note-offs and All Notes Off go out in a ``finally``, so a failed
+        exchange cannot leave a note hanging. This drives sound output only;
+        it writes nothing.
+        """
+        if not 0 <= channel <= 15:
+            raise ValueError(f"channel {channel} is outside 0-15")
+        key = 0x90 | channel
+        release = 0x80 | channel
+        level = self.AUDITION_VELOCITY if velocity is None else int(velocity)
+        if not 0 <= level <= 127:
+            raise ValueError(f"velocity {level} is outside 0-127")
+        phrase = self.AUDITION_NOTES if notes is None else tuple(notes)
+        try:
+            for note in phrase:
+                self._send(bytes((key, note & 0x7F, level)))
+                time.sleep(self.AUDITION_HOLD)
+                self._send(bytes((release, note & 0x7F, 0)))
+                time.sleep(self.AUDITION_GAP)
+        finally:
+            self._send(bytes((0xB0 | channel, 123, 0)))
 
     def write_performance_blocks(
         self,

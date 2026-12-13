@@ -232,7 +232,8 @@ rxved is a terminal browser for the Roland XV-2020 that displays the three numbe
   computer-side store of the XV-2020's own user-memory records (patches,
   rhythm sets, performances): import `.syx`/`.mid`/`.sqs` files, capture the
   three user banks silently, browse, annotate and dedupe. Read-only towards
-  the synth — nothing is sent back, previewed or selected. See
+  the synth — nothing is selected, and a pre-listen loads only the edit
+  buffer (the temporary patch area), verified block by block. See
   [docs/LIBRARY.md](docs/LIBRARY.md).
 - **A CLI** (`rxvcli`) for everything, most of which needs no synth at all.
 - **Multi-mode setup** (`m`) — all 16 Performance Parts editable, with a report on why any channel is silent.

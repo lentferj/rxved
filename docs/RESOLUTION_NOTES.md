@@ -1182,3 +1182,45 @@ including a 4-byte one.
   carries a whole 196-slot sweep is the next thing to measure.
 - A capture that abandons a whole bank after one timeout is honest but
   expensive: the retries cost about 25 extra reads here.
+
+## §16 — The first hardware write (2026-12-13)
+
+**What was run.** `rxvcli db-restore --id 1 --bank USER --slot 1
+--gap 0.1 --yes`, with the source record taken from a paced full capture
+of the same unit. The record was written back over the slot it came from,
+so the bytes could not change; the point was to prove the path, not to
+move a sound.
+
+**What happened, in order.**
+
+1. Preflight resolved the source and the destination slot and refused to
+   continue without `--yes`; no port was opened before that.
+2. All three user banks were read into a fresh backup file at 100 ms
+   pacing: 196 slots, no stall, exit 0 from that step.
+3. The destination was named with the name the backup held:
+   `overwriting USER slot 001 ('Analogue!') with 'Analogue!'`.
+4. Nine DT1 frames went out, one per block, each followed by an RQ1
+   read-back. All nine matched.
+5. The command exited 0. An independent `read_record` of `USER 001`
+   afterwards returned 948 bytes equal to the library row.
+
+**What it establishes.**
+
+- A DT1 to a user patch block address writes that block, and the user
+  patch area's block addresses in `xv.layouts` are right for a write as
+  well as a read.
+- The read-back comparison is not vacuous: it compares what the unit
+  returns with what was sent, per block.
+- A full backup at 100 ms fits in one session, so the fence's first step
+  is achievable on this unit.
+
+**What it does not establish.**
+
+- Rhythm (`R-USER`) writes have not been run. The block table is the same
+  shape, but "same shape" is not evidence.
+- Only an identical-content restore was tried. A restore that changes a
+  slot has not been run, so nothing here says how a *different* record
+  behaves when the unit is playing that slot.
+- No timing was measured beyond "it completed".
+- The cause of the 20 ms stall in §15 is still unknown; `--gap 0.1` is a
+  workaround that worked twice, not an explanation.

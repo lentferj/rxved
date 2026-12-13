@@ -432,3 +432,24 @@ Open, in order:
   main thread; the worker seam would need to debounce and cancel first.
 - **the audition is fixed.** One C major arpeggio, no note choice, no
   channel selection in the UI: it plays the bridge's channel.
+
+## 20. Importing JV-1080 patches through the unit
+
+**Status:** the unit converts (RESOLUTION_NOTES §19, one patch, verified);
+nothing in rxved uses it yet.
+
+`tools/jv_probe.py` proved the path by hand. Turning it into an import means,
+per JV patch: re-address its five frames to `03 00 xx 00`, send them paced,
+read `1F 00 00 00` back, store the 948 bytes with JV provenance, and restore
+the edit buffer at the end. It writes only the edit buffer, but it **does
+replace unsaved edits and plays no part in the fence**, so it needs the same
+gate as a preview. Open questions, in order:
+
+- the verdict on a patch that uses SR-JV80 waves the unit lacks (verify
+  only proves the bytes, not the sound);
+- a SoundArtMedia `.MID` has JV patches, performances and rhythm sets mixed:
+  only the patches can go this way;
+- speed: 5 frames at 100 ms plus a 9-block read per patch, a few seconds each;
+- the library screen's `I` and `db-import` would need to offer it only when a
+  unit is connected, and say plainly that the unit is being written to.
+

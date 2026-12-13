@@ -1353,3 +1353,48 @@ converts JV-1080 data, and nothing here has tried that on the unit.
 count; `.xvl` patch libraries are imported with the entry number as the slot
 and `XVL` as the label; a refused file names an `.xvl` beside it. All three
 purchased soundsets import through their `.xvl`.
+
+## §19 — The XV-2020 converts JV-1080 patches itself (2026-12-13)
+
+**The question.** §18 left open whether the XV-2020 accepts JV-1080 data.
+The Roland XV Librarian does not (it refused a JV `.MID` and an XP `.SVD`).
+
+**The experiment** (`tools/jv_probe.py`, one patch, once). The XV edit buffer
+(`1F 00 00 00`, 948 bytes) was read as a snapshot. Patch 1 of a JV-1080
+soundset -- five DT1 frames, Common 72 bytes and four Tones of 129 -- was
+re-addressed from the JV user area (`11 00 xx 00`) to the JV-1080's
+**temporary patch** (`03 00 xx 00`, JV-1080 Owner's Manual p. 150) with
+checksums recomputed, keeping model `6A`, and sent 100 ms apart. No frame
+addressed the JV user area, so no stored memory could be hit. The builder was
+first checked against the manual's own worked example (p. 150, checksum 51H).
+
+**What happened.**
+
+- The XV edit buffer changed: 87 of 948 bytes differ from the snapshot.
+- Its name field equals the JV patch's, and **all 948 bytes equal entry 1 of the
+  vendor's `.xvl` for the same patch, with zero differing bytes.** So the unit
+  converts a JV-1080 patch into an XV-2020 patch by itself, and the vendor's
+  `.xvl` is that conversion.
+- The snapshot was loaded back and read back equal; a full 196-slot capture at
+  100 ms afterwards matched the verified backup on every slot, 0 failed.
+
+**What it establishes.** Model-`6A` DT1 to `03 00 xx 00` is accepted by the
+XV-2020 and converted in the temporary patch area. The conversion includes the
+effects (the XV's separate MFX, Chorus and Reverb blocks came out equal to the
+vendor's). The edit buffer is bounded storage, so this is not a fence
+operation.
+
+**What it does not establish.**
+
+- One patch, once. Whether *every* JV patch converts, including ones that use
+  SR-JV80 expansion waves, is untested. A patch that depends on a board the
+  unit lacks may convert but sound wrong; the bytes would still verify.
+- Nothing about JV rhythm sets or performances. Their JV addresses (`02 09 00
+  00`, `02 00 00 00`) are different areas, and the XV-2020 publishes no
+  temporary area for either kind (§17), so they are not attempted.
+- Six frames arrived from the unit after the send, the first an `RQ1`-shaped
+  message for `1F 00 00 00` and the rest our own JV frames. The likeliest
+  reading is that the input port echoes our own output, but it was not
+  isolated and is not relied on.
+- Whether a *stored* slot can be written the same way (JV user-area
+  addresses) was deliberately not tried: that would write user memory.

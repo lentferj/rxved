@@ -342,7 +342,7 @@ instrument. Deferred to its own gated wave; not part of this library.
 
 ## 18. Restoring one record into a user slot — `db-restore`
 
-**Status:** done 2026-12-13 and run once against the hardware. The backup half is
+**Status:** done 2026-12-13 and run against the hardware (five restores). The backup half is
 `db-capture`; together they are the "back up the banks, then write" pair.
 
 `rxvcli db-restore` writes one stored patch or rhythm record into a user
@@ -360,13 +360,15 @@ slot. The order is the fence in `CLAUDE.md`, in the CLI's spelling:
 
 Open, in the order they should be closed:
 
-- **run once, on one slot.** `USER 001` was written back over `USER 001`
-  at `--gap 0.1`: a 196-slot paced backup, nine blocks sent, nine read
-  back, exit 0, and an independent read afterwards matched the library
-  record byte for byte. That proves the write path and the backup step on
-  a patch slot. It says nothing yet about rhythm slots, about a record
-  that *differs* from what the slot held, or about how long a full write
-  takes. See `docs/RESOLUTION_NOTES.md` §16.
+- **run five times on the unit.** A no-op patch restore; `USER 001`'s
+  record written over `USER 002` (content *changed*), verified, then
+  `USER 002`'s own record written back as an undo; and `R-USER 001` into
+  `R-USER 001` (92 blocks, the first rhythm write). Every run took a
+  196-slot backup at `--gap 0.1` first, and every block of every write
+  read back. See `docs/RESOLUTION_NOTES.md` §16.
+- **not established:** how the unit sounds while a slot it is playing is
+  overwritten (only stored memory was inspected), and write timing (each
+  run was dominated by its ten-minute backup).
 - **no TUI path.** `XvLibraryScreen.action_send` still refuses. A screen
   would need the arm-then-fire modal from `CLAUDE.md`, and it must not be
   one keystroke from the browser.

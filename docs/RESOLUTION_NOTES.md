@@ -1214,13 +1214,41 @@ move a sound.
 - A full backup at 100 ms fits in one session, so the fence's first step
   is achievable on this unit.
 
+**Three more restores, the same day.** Each one took its own 196-slot
+backup at 100 ms first (exit 0), named its destination, and verified every
+block:
+
+1. `USER 001`'s record written over `USER 002`, whose content **differed**:
+   nine blocks, all read back, and `USER 001` re-read unchanged afterwards.
+2. `USER 002`'s own record written back into `USER 002`: nine blocks, all
+   read back, slot equal to the pre-test content again.
+3. `R-USER 001` written back into `R-USER 001`: **92 blocks**, all read
+   back. This is the first time the rhythm block table was used as a
+   writer, and the first rhythm write of any kind.
+
+**What it establishes.**
+
+- A DT1 to a user patch block address writes that block, and the user
+  patch area's block addresses in `xv.layouts` are right for a write as
+  well as a read.
+- The read-back comparison is not vacuous: it compares what the unit
+  returns with what was sent, per block.
+- Overwriting a slot with different content works, and the original can be
+  put back from the backup: the change, the verification and the undo all
+  behaved.
+- The rhythm writer works: 92 blocks to `R-USER`, each read back.
+- A full backup at 100 ms fits in one session, so the fence's first step
+  is achievable on this unit.
+
 **What it does not establish.**
 
-- Rhythm (`R-USER`) writes have not been run. The block table is the same
-  shape, but "same shape" is not evidence.
-- Only an identical-content restore was tried. A restore that changes a
-  slot has not been run, so nothing here says how a *different* record
-  behaves when the unit is playing that slot.
-- No timing was measured beyond "it completed".
+- Nothing about how the unit *sounds* while a slot it is playing is
+  overwritten. The writes are to stored memory; the edit buffer was not
+  inspected before or after.
+- No write timing was measured beyond "it completed". Each run was
+  dominated by its 196-slot backup (about ten minutes at 100 ms); the
+  nine- or ninety-two-block write itself is seconds.
+- Performances are not restored through this path at all; `perf-restore`
+  owns them.
 - The cause of the 20 ms stall in §15 is still unknown; `--gap 0.1` is a
-  workaround that worked twice, not an explanation.
+  workaround that held for five runs, not an explanation.

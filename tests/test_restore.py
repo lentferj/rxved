@@ -355,3 +355,98 @@ class TestTheCommand:
         assert cli.main(common) == 2
         assert "--record 1-2" in capsys.readouterr().err
         assert not (tmp_path / "bk.db").exists()
+
+
+class _Paced:
+    """A device that records the pace it was given and reads nothing."""
+
+    def __init__(self) -> None:
+        self.gaps: list[float] = []
+
+    def pace(self, gap: float) -> None:
+        self.gaps.append(gap)
+
+    def read_record(self, kind, base, *, timeout, lock):
+        raise TimeoutError("no reply: one of five causes")
+
+
+class TestThePace:
+    def test_pace_sets_the_bridge_gap(self) -> None:
+        class Wrapper:
+            _gap = 0.02
+
+        device = EchoBridge()
+        device._out = Wrapper()  # type: ignore[attr-defined]
+        device.pace(0.1)
+        assert device._out._gap == 0.1
+        with pytest.raises(ValueError, match="zero or more"):
+            device.pace(-0.1)
+
+    def test_a_bridge_without_a_paced_output_refuses(self) -> None:
+        with pytest.raises(ValueError, match="no settable send pace"):
+            EchoBridge().pace(0.1)
+
+    def test_capture_applies_the_gap_before_reading(self, tmp_path: Path) -> None:
+        args = _args(
+            [
+                "db-capture",
+                "--db",
+                str(tmp_path / "lib.db"),
+                "--bank",
+                "R-USER",
+                "--slot",
+                "1",
+                "--gap",
+                "0.1",
+            ]
+        )
+        dbcli.preflight(args)
+        device = _Paced()
+        # One failing slot and nothing captured: the command reports a
+        # failure, and the pace was still set before the sweep began.
+        assert dbcli.run(args, device) == 1
+        assert device.gaps == [0.1]
+
+    def test_restore_applies_the_gap_before_backing_up(self, tmp_path: Path) -> None:
+        source = write_patch_file(tmp_path / "in.syx")
+        args = _args(
+            [
+                "db-restore",
+                "--db",
+                str(tmp_path / "lib.db"),
+                "--file",
+                str(source),
+                "--bank",
+                "USER",
+                "--slot",
+                "1",
+                "--backup",
+                str(tmp_path / "bk.db"),
+                "--gap",
+                "0.1",
+                "--yes",
+            ]
+        )
+        dbcli.preflight(args)
+        device = _Paced()
+        with pytest.raises(dbcli.UsageError, match="backup incomplete"):
+            dbcli.run(args, device)
+        assert device.gaps == [0.1]
+        assert not (tmp_path / "bk.db").exists()
+
+    def test_a_bad_gap_is_refused(self, tmp_path: Path) -> None:
+        args = _args(
+            [
+                "db-capture",
+                "--db",
+                str(tmp_path / "lib.db"),
+                "--bank",
+                "R-USER",
+                "--slot",
+                "1",
+                "--gap",
+                "9",
+            ]
+        )
+        with pytest.raises(dbcli.UsageError, match="0-5 seconds"):
+            dbcli.preflight(args)

@@ -1129,41 +1129,50 @@ earlier tracks. No MIDI timing is interpreted. Upstream candidate for
 
 **What was done.** A full read of the three user banks (`USER` 128,
 `R-USER` 4, `P-USER` 64) against the maintainer's XV-2020, through
-`rxvcli db-capture`, with the default 2 s per-request timeout and no gap
-between requests.
+`rxvcli db-capture` and a one-off fill script that uses the same
+`XvBridge.read_record` calls.
 
-**What happened.** The sweep stalled twice, each time losing the request
-in flight and then -- by design -- abandoning the remainder of that bank:
+**What happened, in order.** Every run used the default 2 s per-request
+timeout unless stated. "Wedged" means the unit still answered a universal
+Identity Request (`F0 7E 10 ...`, device byte `0x10`) but ignored every
+Roland RQ1 -- temporary patch, user patch, rhythm, performance and Setup,
+including a 4-byte one.
 
-| attempt | failure | records kept | unattempted |
-| --- | --- | --- | --- |
-| 1 | `USER 099`, last block `30 62 26 00` | 166 | 29 |
-| 2 (retry of 100-128) | `USER 104`, first block `30 67 00 00` | 4 more | 24 |
-
-Both stalls cleared on a retry: slot 99 read correctly on the next
-attempt with a 5 s timeout, and the 24 remainder filled with a 30 ms gap
-after each reply and up to five retries. `R-USER` and `P-USER` never
-failed, which is consistent with the patch bank being the long run rather
-than with a bad address.
+| run | pace | outcome |
+| --- | --- | --- |
+| sweep 1 | 20 ms | 99 slots read, then silence at `30 62 26 00`; 29 unattempted |
+| slot 99 alone, ~1 min later | 20 ms | read correctly |
+| slots 100-128 | 20 ms | 4 slots read, then silence at `30 67 00 00` |
+| fill attempt, new process | 20 ms | wedged: every slot failed |
+| after a power cycle | 20 ms | 10 slots read, then silence at `USER 114` |
+| fill attempt, new process | 20 ms | wedged: every slot failed |
+| after a power cycle | 100 ms | `USER 114-120` read, unit still answering |
+| same session, continued | 100 ms | `USER 121-128` read; all 196 records now held |
 
 **What it means.**
 
-- The recorded timeouts are *not* evidence about one cause. Per the manual
-  a request the unit cannot serve is answered with silence, so a lost
-  answer is indistinguishable from a busy unit, a dropped byte, or a
-  receive-queue overflow. The CLI message says exactly that.
-- Back-to-back RQ1s at full speed are **not reliable enough for a full
-  bank on this unit**. The failure rate seen was roughly one request in
-  every four to five slots' worth of traffic (about 1 in 1,000 requests).
-  This is the concrete reason `CLAUDE.md` calls `SEND_GAP`/`SELECT_GAP`
-  guesses and TODO 16 is still open: the *safe* gap has not been measured,
-  only that 30 ms plus retries worked for 24 slots.
+- The wedge is a *state*, not per-address and not random loss: after it
+  begins, every RQ1 in every area times out, while Identity still answers.
+  A fresh port handle in a new process did **not** clear it; a power cycle
+  did. Whether the state also clears after a long idle is not established
+  -- one retry about a minute after the first stall succeeded, and one
+  retry several minutes after the second did not.
+- **The pace is the lever.** At 20 ms the unit wedged in three separate
+  runs, after roughly 37, 95 and 892 requests since the last successful
+  period. At 100 ms, 15 consecutive slots (135 requests, about 13 KB of
+  replies) completed without incident. Slower is not proven *sufficient*
+  for all 196 slots in one session -- those 15 were the last ones missing
+  -- but it is the only pace that completed a batch after a wedge.
+- The cause is **not identified**. A saturated MIDI output buffer, a
+  firmware latch, or a USB-MIDI hiccup all fit; the protocol cannot tell
+  them apart, and this note does not pick one.
 - `db-restore` refuses a backup with any failure or unattempted slot, so
-  the first, partial sweep could not have been used as the safety net for
-  a restore. That refusal is deliberately strict and was exercised here
-  for real.
+  none of the partial sweeps could have served as a safety net. That
+  refusal is deliberately strict and was exercised here for real.
+- **Consequence for `db-restore`:** its mandatory full backup would have
+  run at the bridge's 20 ms pace and could not be expected to complete on
+  this unit. `XvBridge.pace()` and `--gap SECONDS` on `db-capture` and
+  `db-restore` now let the caller state the pace; whether `--gap 0.1`
+  carries a whole 196-slot sweep is the next thing to measure.
 - A capture that abandons a whole bank after one timeout is honest but
-  expensive: the retry cost 25 extra reads. A per-slot retry inside
-  `xv.capture` (with the gap) would be the natural fix; not changed in
-  this wave, and listed in TODO 16.
-
+  expensive: the retries cost about 25 extra reads here.

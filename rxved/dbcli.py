@@ -613,10 +613,27 @@ def _dedupe_discard(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _apply_pace(device: Any, args: argparse.Namespace) -> None:
+    """Honour --gap before a sweep sends anything.
+
+    Refused rather than ignored on a device that has no settable pace: an
+    accepted-and-ignored flag would say the sweep was slowed when it was
+    not.
+    """
+    gap = getattr(args, "gap", None)
+    if gap is None:
+        return
+    pace = getattr(device, "pace", None)
+    if pace is None:
+        raise UsageError("this device has no settable send pace")
+    pace(gap)
+
+
 def _cmd_capture(args: argparse.Namespace, device: Any) -> int:
     if device is None:
         print("error: capture needs a device (or --demo)", file=sys.stderr)
         return 1
+    _apply_pace(device, args)
     selected = cap.selection(args.bank, args.slot or ())
     notes = _capture_notes(args)
     label = ", ".join(sorted({slot.bank_id for slot in selected}))
@@ -834,6 +851,7 @@ def _cmd_restore(args: argparse.Namespace, device: Any) -> int:
         return 1
     plan = _restore_plan(args)
     path = _backup_path(args)
+    _apply_pace(device, args)
     count, outcome = _backup_user_banks(device, path)
     previous = _captured_name(outcome, plan.bank_id, plan.slot)
     name = _record_name(plan.body, plan.kind)
@@ -879,6 +897,19 @@ def add_import_flags(
         sp.add_argument("--kind", choices=list(KINDS), default=None)
     if files:
         sp.add_argument("file", nargs="+")
+
+
+def _add_gap_flag(sp: argparse.ArgumentParser, what: str) -> None:
+    """The pace knob both device commands take, with the measured value."""
+    sp.add_argument(
+        "--gap",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=f"minimum gap between SysEx requests during {what} "
+        f"(default: the bridge's 20 ms guess; 0.1 is the pace that "
+        f"completed a sweep on the maintainer's unit)",
+    )
 
 
 def register(sub: Any) -> None:
@@ -940,6 +971,7 @@ def register(sub: Any) -> None:
         metavar="N",
         help="one 1-based display number; needs exactly one --bank",
     )
+    _add_gap_flag(sp, "the sweep")
     sp.set_defaults(handler=_cmd_capture, needs_device=True)
 
     sp = sub.add_parser(
@@ -993,6 +1025,7 @@ def register(sub: Any) -> None:
         action="store_true",
         help="confirm the overwrite; without it nothing is sent",
     )
+    _add_gap_flag(sp, "the pre-write backup")
     sp.set_defaults(handler=_cmd_restore, needs_device=True)
 
 
@@ -1002,6 +1035,10 @@ def register(sub: Any) -> None:
 def preflight(args: argparse.Namespace) -> None:
     """Everything that can be refused before a port or library is opened."""
     command = args.command
+    if command in ("db-capture", "db-restore"):
+        gap = getattr(args, "gap", None)
+        if gap is not None and not 0 <= gap <= 5:
+            raise UsageError(f"--gap is 0-5 seconds, not {gap}")
     if command == "db-list":
         try:
             syxdb.selection_of(args)
@@ -1041,7 +1078,7 @@ def preflight(args: argparse.Namespace) -> None:
         for path in args.file:
             if os.path.isdir(path):
                 raise UsageError(f"{path} is a directory, not a file")
-    elif command == "db-restore":
+    if command == "db-restore":
         plan = _restore_plan(args)
         args.restore_plan = plan
         if not args.yes:

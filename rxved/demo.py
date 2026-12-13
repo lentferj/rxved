@@ -450,6 +450,11 @@ class DemoBridge:
             return head + tail
         return bytes((seed + i) & 0x7F for i in range(block.size))
 
+    def pace(self, gap: float) -> None:
+        """The fake has no wire, so a pace is accepted and does nothing."""
+        if float(gap) < 0:
+            raise ValueError(f"a gap is zero or more seconds, not {gap!r}")
+
     def write_record_blocks(
         self, kind, base, body, *, on_progress=None, verify=True, timeout=None
     ):

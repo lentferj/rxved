@@ -306,19 +306,27 @@ makes no conversion.
 
 ## 16. Capture latency
 
-**Status:** partly answered 2026-12-13 on hardware; still open on the safe
-gap, and on a retry policy.
+**Status:** partly answered 2026-12-13 on hardware. Still open: the cause
+of the stall, a pace proven safe for a full sweep, and recovery.
 
-A full read of all three user banks lost one request in the patch bank
-twice: about one lost request per 1,000, roughly every four to five
-slots of traffic, at the default 2 s timeout and with no gap between
-requests. Both stalls cleared on a retry; 30 ms between replies plus up
-to five retries filled the 24 remaining slots. `R-USER` and `P-USER`
-never failed.
+At the bridge's 20 ms pace the unit stalled in three separate runs: it
+kept answering a universal Identity Request but ignored every Roland RQ1,
+and a fresh port handle did not clear it -- a power cycle did. At 100 ms,
+15 consecutive slots (135 requests, about 13 KB of replies) read cleanly
+and the unit stayed alive. The pace is the lever; the *cause* is not
+established and the notes do not pick one.
 
-What is still open: **the safe gap** (only that 30 ms worked, not that it
-is the minimum), and **a per-slot retry inside `xv.capture`** -- today one
-timeout abandons the rest of the bank, which cost 25 extra reads here.
+Open, in order:
+
+- **a per-request pace `xv.capture` can raise.** Done 2026-12-13:
+  `XvBridge.pace()` and `--gap SECONDS` on `db-capture` and `db-restore`.
+- **a per-slot retry instead of abandoning the bank** on one timeout.
+- **what the message should say** to a user whose unit stalls mid-backup.
+  It must list the possible causes rather than pick one, and it must not
+  suggest a power cycle as if that were known to be the fix.
+- **a full 128-slot sweep at 100 ms**, unmeasured. The 15 slots above were
+  the tail of the bank, not the whole of it.
+
 Evidence: `docs/RESOLUTION_NOTES.md` §15.
 
 ## 17. Preset capture by selection (gated)
@@ -363,10 +371,16 @@ Open, in the order they should be closed:
   `XvBridge.write_performance_blocks` (performance) loop over the same
   layout table. They are kept apart on purpose for now, so each area has
   exactly one writer; a later change could make one delegate to the other.
-- **a full backup per restore is slow.** 3,824 requests for one patch
-  write. That is deliberate (the fence asks for a full backup, not one
-  slot), but a `--backup` path that already holds a verified full dump of
-  the same session is not accepted yet.
+- **the mandatory backup is slow, and needs `--gap`.** 3,824 requests for
+  one patch write. At the bridge's 20 ms pace this unit stalls part-way
+  (TODO 16), so on hardware the backup needs `--gap 0.1`; a full sweep at
+  that pace has not been timed yet. A stall still means a refusal and a
+  partial backup file, which is the fence working.
+- **a `--backup` path that already holds a verified full dump** of the
+  same session is refused, on purpose, because the fence asks for the
+  destination to be backed up first. If paced capture lands, that refusal
+  becomes a speed problem rather than a correctness one, and can be
+  revisited then.
 
 **Also found while validating the importer against real files:** one
 unreadable container aborts a `db-import` batch. `db-import dir/*.syx

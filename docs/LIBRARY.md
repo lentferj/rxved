@@ -22,7 +22,9 @@ open.
 The library holds native XV-2020 user-memory records. You can:
 
 - import soundset files (`.syx`, `.mid`, `.sqs`);
-- capture the `USER`, `R-USER` and `P-USER` banks silently;
+- capture the `USER`, `R-USER` and `P-USER` banks silently, with
+  `db-capture --gap SECONDS` for a unit that stalls at the default
+  20 ms pace;
 - browse, search and annotate records;
 - find duplicate groups, then merge or erase them;
 - write one stored patch or rhythm record back into a user slot, from the

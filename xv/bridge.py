@@ -1704,6 +1704,25 @@ class XvBridge:
     WRITABLE_RECORD_KINDS = ("patch", "rhythm")
     WRITABLE_RECORD_BANKS = ("USER", "R-USER")
 
+    def pace(self, gap: float) -> None:
+        """Set the minimum gap between SysEx sends, in seconds.
+
+        ``SEND_GAP`` is a guess, and a unit that stalls part-way through a
+        sweep is the evidence that it is only a guess (RESOLUTION_NOTES
+        §15). A caller that has found a pace its own unit tolerates -- the
+        ``--gap`` option of ``db-capture`` and ``db-restore`` -- says so
+        here. Nothing is adjusted automatically: guessing twice would be
+        worse than guessing once, and a silent slow-down would make a
+        progress screen lie about how long the sweep takes.
+        """
+        value = float(gap)
+        if value < 0:
+            raise ValueError(f"a gap is zero or more seconds, not {gap!r}")
+        wrapper = getattr(self, "_out", None)
+        if wrapper is None or not hasattr(wrapper, "_gap"):
+            raise ValueError("this bridge has no settable send pace")
+        wrapper._gap = value
+
     def write_record_blocks(
         self,
         kind: str,

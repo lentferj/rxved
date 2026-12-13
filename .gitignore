@@ -40,3 +40,6 @@ htmlcov/
 # crashed run should not leave one for `git add -A` to pick up.
 .secrets.baseline.prev
 .secrets.baseline.tmp
+
+# Local agent tooling state; never part of the published tree.
+.opencode/

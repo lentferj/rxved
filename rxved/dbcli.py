@@ -445,8 +445,17 @@ def _import_sources(
 
 def _cmd_import(args: argparse.Namespace) -> int:
     sources: list[tuple[importer.ImportSource, list[importer.ImportedRecord]]] = []
+    refused = 0
     for path in args.file:
-        source = importer.read_import(path)
+        try:
+            source = importer.read_import(path)
+        except (OSError, ValueError) as exc:
+            # One unreadable container must not cost the rest of the batch.
+            # The importer's damage model is per file: name the refusal, keep
+            # going, and let the exit code say that something was not read.
+            print(f"{path}: refused: {exc}", file=sys.stderr)
+            refused += 1
+            continue
         usable = _kind_filter(source, args.kind)
         sources.append((source, usable))
         print(
@@ -464,14 +473,16 @@ def _cmd_import(args: argparse.Namespace) -> int:
             except ValueError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
-            return _import_sources(store, sources, args, dry_run=True)
-    with mutable_store(args.db) as store:
-        try:
-            _check_target(store)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-        return _import_sources(store, sources, args, dry_run=False)
+            code = _import_sources(store, sources, args, dry_run=True)
+    else:
+        with mutable_store(args.db) as store:
+            try:
+                _check_target(store)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            code = _import_sources(store, sources, args, dry_run=False)
+    return 1 if refused else code
 
 
 def _cmd_list(args: argparse.Namespace) -> int:

@@ -388,8 +388,8 @@ Open, in the order they should be closed:
   becomes a speed problem rather than a correctness one, and can be
   revisited then.
 
-**Also found while validating the importer against real files:** one
-unreadable container aborts a `db-import` batch. `db-import dir/*.syx
-dir/*.xvl` parses up to the `.xvl` and exits 1 there, so later files are
-never read. Per-file refusal (report it, keep going, exit 1 at the end)
-would match the rest of the importer's damage model. Not changed yet.
+**Fixed 2026-12-13:** one unreadable container used to abort a `db-import`
+batch -- `db-import dir/*.syx dir/*.xvl` stopped at the `.xvl`, so later
+files were never read. The refusal is now per file: the file is named,
+the rest of the batch is imported, and the exit code is 1. Found by
+running `db-import` over a directory that mixed `.syx` and `.xvl`.

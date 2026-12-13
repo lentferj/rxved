@@ -21,7 +21,9 @@ open.
 
 The library holds native XV-2020 user-memory records. You can:
 
-- import soundset files (`.syx`, `.mid`, `.sqs`);
+- import soundset files (`.syx`, `.mid`, `.sqs`); a file this build
+  cannot read is refused by name and the rest of the batch is still
+  imported, with exit code 1;
 - capture the `USER`, `R-USER` and `P-USER` banks silently, with
   `db-capture --gap SECONDS` for a unit that stalls at the default
   20 ms pace;

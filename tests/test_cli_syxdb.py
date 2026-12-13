@@ -218,8 +218,8 @@ class TestImport:
         source = tmp_path / "bad.syx"
         source.write_bytes(b"\x00not sysex")
         target = tmp_path / "lib.db"
-        with pytest.raises(SystemExit):
-            cli.main(["db-import", str(source), "--db", str(target)])
+        # An unknown container is refused by name, per file, with exit 1.
+        assert cli.main(["db-import", str(source), "--db", str(target)]) == 1
         assert not target.exists()
 
     def test_a_standard_midi_file_without_records_is_a_failure(
@@ -283,9 +283,23 @@ class TestImport:
         source = tmp_path / name
         source.write_bytes(data)
         target = tmp_path / "lib.db"
-        with pytest.raises(SystemExit):
-            cli.main(["db-import", str(source), "--db", str(target)])
+        # Refused, and the refusal is the exit code rather than a traceback:
+        # a batch of files continues past one this build cannot read.
+        assert cli.main(["db-import", str(source), "--db", str(target)]) == 1
         assert not target.exists()
+
+    def test_one_unreadable_file_does_not_abort_the_batch(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        good = write_syx(tmp_path / "good.syx", *patch_frames(1, seed=1))
+        bad = tmp_path / "invented.xvl"
+        bad.write_bytes(b"XVLibrarianFile0000" + bytes(8))
+        target = tmp_path / "lib.db"
+        # The good file is still imported, and the exit code says the batch
+        # was not wholly read.
+        assert cli.main(["db-import", str(bad), str(good), "--db", str(target)]) == 1
+        assert [row.source_slot for row in rows(target)] == [1]
+        assert f"{bad}: refused" in capsys.readouterr().err
 
 
 class TestListingAndAnnotations:

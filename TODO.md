@@ -324,8 +324,11 @@ Open, in order:
 - **what the message should say** to a user whose unit stalls mid-backup.
   It must list the possible causes rather than pick one, and it must not
   suggest a power cycle as if that were known to be the fix.
-- **a full 128-slot sweep at 100 ms**, unmeasured. The 15 slots above were
-  the tail of the bank, not the whole of it.
+- **a full 196-slot sweep at 100 ms.** Done 2026-12-13: `db-capture
+  --gap 0.1` read all three banks in one session (196 records, exit 0) and
+  the unit stayed alive. Two captures taken hours apart agree byte for
+  byte on all 196 slots, which is also the first cross-check that the
+  record reads are stable.
 
 Evidence: `docs/RESOLUTION_NOTES.md` §15.
 

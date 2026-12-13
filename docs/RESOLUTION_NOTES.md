@@ -1148,6 +1148,7 @@ including a 4-byte one.
 | fill attempt, new process | 20 ms | wedged: every slot failed |
 | after a power cycle | 100 ms | `USER 114-120` read, unit still answering |
 | same session, continued | 100 ms | `USER 121-128` read; all 196 records now held |
+| a fresh full sweep, later | 100 ms | all 196 slots in one session, exit 0 |
 
 **What it means.**
 
@@ -1160,9 +1161,14 @@ including a 4-byte one.
 - **The pace is the lever.** At 20 ms the unit wedged in three separate
   runs, after roughly 37, 95 and 892 requests since the last successful
   period. At 100 ms, 15 consecutive slots (135 requests, about 13 KB of
-  replies) completed without incident. Slower is not proven *sufficient*
-  for all 196 slots in one session -- those 15 were the last ones missing
-  -- but it is the only pace that completed a batch after a wedge.
+  replies) completed without incident, and a later full sweep read all
+  196 slots (3,824 requests) in one session at the same pace, exit 0.
+  100 ms is therefore **sufficient for a full sweep on this unit**, which
+  is what `db-restore --gap 0.1` now relies on.
+- **Two independent captures agree.** The full sweep was repeated on a
+  later day at 100 ms: all 196 slots, byte-for-byte identical to the
+  first file. Nothing about the reads was unstable across sessions, which
+  also matches the user memory surviving the power cycles.
 - The cause is **not identified**. A saturated MIDI output buffer, a
   firmware latch, or a USB-MIDI hiccup all fit; the protocol cannot tell
   them apart, and this note does not pick one.

@@ -535,6 +535,8 @@ rxvcli perf-list                  # backups on disk
 rxvcli db-import FILE...          # import .syx / .mid / .sqs records into the library
 rxvcli db-list                    # list library records
 rxvcli db-capture --bank R-USER   # silently read a user bank into the library
+rxvcli db-capture --bank USER --gap 0.1   # ...slower, for a unit that
+                                  #   stalls part-way at the default pace
 rxvcli db-restore --id 12 --bank USER --slot 5 --yes   # **DESTRUCTIVE**
                                   #   one stored record into a user slot;
                                   #   backs all three user banks up first

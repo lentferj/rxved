@@ -230,17 +230,29 @@ rxved is a terminal browser for the Roland XV-2020 that displays the three numbe
   favourites](#reading-a-marked-up-printout-into-favourites).
 - **A patch library** (`L` in the browser, `db-*` on the command line) — a
   computer-side store of the XV-2020's own user-memory records (patches,
-  rhythm sets, performances): import `.syx`/`.mid`/`.sqs` files, capture the
-  three user banks silently, browse, annotate and dedupe. Read-only towards
-  the synth — nothing is selected, and a pre-listen loads only the edit
-  buffer (the temporary patch area), verified block by block. See
-  [docs/LIBRARY.md](docs/LIBRARY.md).
+  rhythm sets, performances): import `.syx`/`.mid`/`.sqs`/`.xvl` files,
+  capture the three user banks silently, browse, annotate and dedupe.
+  A pre-listen writes only the temporary patch edit buffer and verifies
+  it block by block.
+- **Convert JV patches through the XV-2020.** The library can import
+  JV-1080- and JV-2080-compatible patches by asking a connected XV-2020
+  to convert them. It saves the current patch edit buffer, sends each JV
+  patch to the unit's temporary patch area, reads the converted XV patch
+  back into the library, then restores and verifies the saved buffer.
+  This writes the unit's edit buffer and temporarily replaces unsaved
+  edits; a failed restore is reported. It never writes the JV user area
+  or a stored user slot. In the library, arm the write gate with `w`
+  and choose the file with `I`, then confirm; on the command line use
+  `rxvcli db-jv-import FILE --yes`. Only patches are converted, not JV
+  performances or rhythm sets. Patches using expansion or PCM-card waves
+  may sound different without the corresponding waves. See
+  [docs/LIBRARY.md](docs/LIBRARY.md) for pacing, cancellation and details.
 - **A CLI** (`rxvcli`) for everything, most of which needs no synth at all.
 - **Multi-mode setup** (`m`) — all 16 Performance Parts editable, with a report on why any channel is silent.
 
   ![Multi-mode setup](docs/screenshots/multimode.png)
 
-  The one screen that writes. It shows every Performance Part — its MIDI
+  This screen writes the temporary performance. It shows every Performance Part — its MIDI
   settings and its effects routing — and underneath, a report on why any
   channel makes no sound.
 
@@ -487,7 +499,7 @@ taking it, because two XV-2020s on one chain is worth refusing over.
 | `V` | filter by rating — exactly, or that many and up (stacks on the view and the categories) |
 | `z` / `Z` | undo / undo all — the favourites store, back to its first state |
 | `/` | search names |
-| `L` | open the sysex library on the bank selected in the left pane — import, silent capture, annotate; nothing is sent back to the synth |
+| `L` | open the sysex library — import, silent capture, annotate, preview or convert JV patches through the temporary edit buffer |
 
   ![Search](docs/screenshots/search.png)
 

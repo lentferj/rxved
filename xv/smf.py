@@ -46,12 +46,12 @@ What it guarantees:
   issue.
 - ``FF type len data`` meta events are skipped; ``FF 2F`` (end of track)
   ends the track, and the rest of that chunk is ignored.
-- ``F0 len payload`` starts a SysEx message. If the payload does not end in
-  ``F7``, only following ``F7 len payload`` events may continue it; the
-  message is emitted when a payload ends in ``F7``. A continued message's
-  ``event`` is the ordinal of the ``F0`` event that began it.
-- ``F7`` outside a continuation is an escape -- raw bytes, not a SysEx
-  message -- and is counted, never stored.
+- ``F0 len payload`` starts a SysEx message. Following ``F7 len payload``
+  events can continue it. Complete concatenated frames are separated, and
+  malformed status bytes are reported rather than incorporated into a frame.
+- ``F7`` outside a continuation is a counted escape of raw MIDI bytes.
+  Complete SysEx frames in it are extracted; incomplete or malformed frames
+  are reported. Other escaped bytes are not interpreted.
 
 ``track`` and ``event`` ordinals are 1-based. File-level issues (header and
 chunk problems) use track 0 and event 0. ``category`` is one of ``header``,
@@ -80,7 +80,7 @@ class SmfMessage:
 
     ``data`` is the whole ``F0 ... F7`` byte string. ``track`` and ``event``
     are 1-based ordinals; for a message split over several SMF events,
-    ``event`` is the ``F0`` event that started it.
+    ``event`` is the event that started it.
     """
 
     data: bytes
@@ -264,13 +264,9 @@ class _TrackParser:
     def _sysex_start(self) -> None:
         length, self.pos = _read_vlq(self.body, self.pos, self.event)
         payload = self._payload(length, "SysEx event")
-        message = bytearray((SYSEX_START,))
-        message.extend(payload)
-        if payload and payload[-1] == SYSEX_END:
-            self._emit(bytes(message), self.event)
-            return
-        self.pending = message
+        self.pending = bytearray((SYSEX_START,))
         self.pending_event = self.event
+        self._sysex_bytes(payload)
 
     def _sysex_continue(self) -> None:
         length, self.pos = _read_vlq(self.body, self.pos, self.event)
@@ -278,11 +274,59 @@ class _TrackParser:
         pending = self.pending
         if pending is None:
             self.escapes += 1
+            self._escape_bytes(payload)
             return
-        pending.extend(payload)
-        if payload and payload[-1] == SYSEX_END:
-            self._emit(bytes(pending), self.pending_event)
-            self.pending = None
+        self._sysex_bytes(payload)
+
+    def _sysex_bytes(self, payload: bytes) -> None:
+        """Consume SysEx packets, accepting only explicit frame boundaries."""
+        for byte in payload:
+            if self.pending is None:
+                if byte != SYSEX_START:
+                    raise _TrackStop(
+                        "status",
+                        "data after SysEx end is not a new F0 frame",
+                        self.event,
+                    )
+                self.pending = bytearray((SYSEX_START,))
+                self.pending_event = self.event
+            elif byte == SYSEX_END:
+                self.pending.append(byte)
+                self._emit(bytes(self.pending), self.pending_event)
+                self.pending = None
+            elif byte >= 0x80:
+                raise _TrackStop(
+                    "status",
+                    f"unexpected status {byte:#04x} inside SysEx",
+                    self.event,
+                )
+            else:
+                self.pending.append(byte)
+
+    def _escape_bytes(self, payload: bytes) -> None:
+        """Extract self-contained frames from an otherwise opaque escape."""
+        start = None
+        for index, byte in enumerate(payload):
+            if start is None:
+                if byte == SYSEX_START:
+                    start = index
+            elif byte == SYSEX_END:
+                self._emit(payload[start : index + 1], self.event)
+                start = None
+            elif byte >= 0x80:
+                self._issue(
+                    self.event,
+                    "status",
+                    f"unexpected status {byte:#04x} inside escaped SysEx",
+                )
+                # A new F0 is an explicit new frame boundary.
+                start = index if byte == SYSEX_START else None
+        if start is not None:
+            self._issue(
+                self.event,
+                "unterminated",
+                "SysEx frame in escape is not terminated by F7",
+            )
 
     def _emit(self, data: bytes, event: int) -> None:
         self.messages.append(SmfMessage(data=data, track=self.track, event=event))

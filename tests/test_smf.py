@@ -217,6 +217,22 @@ class TestEvents:
         assert result.messages[0].data == b"\xf0" + PAYLOAD
         assert result.messages[0].data[-1] == 0xF7
 
+    def test_concatenated_frames_are_separate(self):
+        result = read_smf(smf(0, track(sysex(PAYLOAD + MESSAGE), END_OF_TRACK)))
+        assert result.messages == (SmfMessage(MESSAGE, 1, 1),) * 2
+        assert result.issues == ()
+
+    @pytest.mark.parametrize("payload", [b"\x01\xf0\x02\xf7", b"\x01\x90\xf7"])
+    def test_status_inside_frame_is_reported(self, payload):
+        result = read_smf(smf(0, track(sysex(payload), END_OF_TRACK)))
+        assert result.messages == ()
+        assert [issue.category for issue in result.issues] == ["status"]
+
+    def test_trailing_data_is_not_joined_to_frame(self):
+        result = read_smf(smf(0, track(sysex(PAYLOAD + b"\x01"), END_OF_TRACK)))
+        assert result.messages == (SmfMessage(MESSAGE, 1, 1),)
+        assert [issue.category for issue in result.issues] == ["status"]
+
     def test_foreign_events_are_skipped(self):
         events = (
             event(0, b"\x90\x3c\x40"),  # note on
@@ -289,6 +305,13 @@ class TestContinuation:
         result = read_smf(smf(0, track(*events)))
         assert result.messages == (SmfMessage(b"\xf0\x41\x10\x00\xf7", 1, 1),)
 
+    def test_continuation_can_finish_and_start_another_frame(self):
+        events = (sysex(PAYLOAD[:3]), escape(PAYLOAD[3:] + MESSAGE), END_OF_TRACK)
+        result = read_smf(smf(0, track(*events)))
+        assert result.messages == (SmfMessage(MESSAGE, 1, 1), SmfMessage(MESSAGE, 1, 2))
+        assert result.issues == ()
+        assert result.escapes == 0
+
     def test_unterminated_when_another_event_arrives(self):
         events = (sysex(b"\x41\x10"), meta(0x01, b"invented"))
         result = read_smf(smf(0, track(*events)))
@@ -314,6 +337,30 @@ class TestEscape:
         result = read_smf(smf(0, track(*events)))
         assert result.messages == ()
         assert result.escapes == 2
+
+    def test_complete_frames_in_escape_are_extracted(self):
+        result = read_smf(smf(0, track(escape(MESSAGE + MESSAGE), END_OF_TRACK)))
+        assert result.messages == (SmfMessage(MESSAGE, 1, 1),) * 2
+        assert result.escapes == 1
+        assert result.issues == ()
+
+    def test_raw_escape_bytes_around_frame_remain_opaque(self):
+        result = read_smf(smf(0, track(escape(b"\x90\x01\x02" + MESSAGE + b"\xf8"))))
+        assert result.messages == (SmfMessage(MESSAGE, 1, 1),)
+        assert result.escapes == 1
+        assert result.issues == ()
+
+    def test_unterminated_escaped_frame_is_reported_not_continued(self):
+        result = read_smf(smf(0, track(escape(b"\xf0\x41"), escape(b"\xf7"))))
+        assert result.messages == ()
+        assert result.escapes == 2
+        assert [issue.category for issue in result.issues] == ["unterminated"]
+
+    def test_malformed_escaped_frame_reports_and_recovers_at_new_f0(self):
+        result = read_smf(smf(0, track(escape(b"\xf0\x41" + MESSAGE))))
+        assert result.messages == (SmfMessage(MESSAGE, 1, 1),)
+        assert result.escapes == 1
+        assert [issue.category for issue in result.issues] == ["status"]
 
 
 class TestTruncation:

@@ -817,28 +817,31 @@ def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]
             1,
         )
     store = libdb.store(path)
+    count = 0
+    written = False
     try:
-        try:
-            with store.transaction():
-                for captured in outcome.records:
-                    slot = captured.slot
-                    store.insert_record(
-                        captured.body,
-                        kind=slot.kind,
-                        source_kind="device",
-                        source_path="",
-                        source_slot=slot.number,
-                        source_label=slot.bank_id,
-                    )
-        except (sqlite3.Error, ValueError, KeyError) as exc:
+        with store.transaction():
+            for captured in outcome.records:
+                slot = captured.slot
+                store.insert_record(
+                    captured.body,
+                    kind=slot.kind,
+                    source_kind="device",
+                    source_path="",
+                    source_slot=slot.number,
+                    source_label=slot.bank_id,
+                )
+        count = store.count()
+        written = True
+    except (sqlite3.Error, ValueError, KeyError) as exc:
+        raise UsageError(f"backup could not be written to {path}: {exc}", 1) from exc
+    finally:
+        # Closed before the half-written file is removed: a Windows host
+        # will not unlink a file that is still open.
+        store.close()
+        if not written:
             with contextlib.suppress(OSError):
                 os.unlink(path)
-            raise UsageError(
-                f"backup could not be written to {path}: {exc}", 1
-            ) from exc
-        count = store.count()
-    finally:
-        store.close()
     return count, outcome
 
 

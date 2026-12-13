@@ -280,6 +280,8 @@ class TestTheCommand:
                     "5",
                     "--backup",
                     str(backup),
+                    "--gap",
+                    "0.1",
                     "--yes",
                 ]
             )

@@ -1282,7 +1282,20 @@ an adapter rather than a screen.
   Notes Off in a `finally` -- but its notes and velocity are the bridge's
   own constants, not a UI setting.
 
-**What is not established on hardware.** Nothing in this section has been
-run against the unit. The addresses are the ones the multi-mode screen
-already writes and the record block table is the one `db-restore` used for
-five verified writes, but "the parts are proven" is not "the whole is".
+**What was run on the unit (2026-12-13).** A one-off script -- not the
+TUI -- snapshotted the edit buffer (948 bytes), loaded one stored patch
+through `load_temporary_patch`, read every block back (no mismatches), read
+the buffer again and found it equal to the library record, auditioned one
+phrase, then loaded the snapshot back and found the buffer equal to it
+again. So the load, the read-back and the audition all do what this section
+says they do.
+
+The script snapshotted and restored because **the feature does not**: a
+preview in the TUI leaves the buffer holding the previewed patch. That
+difference is the point to keep in mind, not a discrepancy in the result.
+
+**What is not established.** A preview while the unit is in PERFORM mode:
+the temporary patch area is what PATCH mode plays, and whether a load is
+audible in PERFORM mode has not been tried. The fixed audition phrase is
+played on the bridge's channel, so a patch whose receive channel differs
+will load and verify but not sound through that phrase.

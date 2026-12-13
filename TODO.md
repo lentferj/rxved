@@ -398,7 +398,7 @@ running `db-import` over a directory that mixed `.syx` and `.xvl`.
 
 ## 19. Pre-listening a library record
 
-**Status:** done 2026-12-13 in the TUI, **untested on hardware**. Modelled
+**Status:** done 2026-12-13 in the TUI, verified once on the unit. Modelled
 on `tg500ed`'s preview seam (gated load into the non-store buffer, read-back
 verdict, optional audition).
 
@@ -410,9 +410,14 @@ refused.
 
 Open, in order:
 
-- **not run against the unit.** The temporary patch area is where the
-  multi-mode screen already writes, and the block writer is the one
-  `db-restore` proved, but a whole-record load has not been observed.
+- **run once on the unit.** A throwaway script snapshotted the edit
+  buffer, loaded a stored patch (nine blocks, all read back), audited the
+  read-back against the library record, auditioned a phrase, and restored
+  the snapshot, which read back equal. The TUI path itself drives the
+  same calls; the script snapshotted because the feature does not.
+- **untested: a preview in PERFORM mode.** The temporary patch area is
+  what PATCH mode plays; whether a load is audible in PERFORM mode has
+  not been tried.
 - **no restore of the buffer it replaced.** The load overwrites unsaved
   edits, exactly as `tg500ed`'s preview does. Reading the buffer first and
   offering to put it back is the honest fix if that matters.

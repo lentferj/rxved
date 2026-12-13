@@ -17,12 +17,13 @@
 
 import pytest
 
-from rxved_fixtures import dt1_frame, frames_for_record, record_for
+from rxved_fixtures import dt1_frame, frames_for_record, jv_dt1_frame, record_for
 from xv import layouts, messages as m
 from xv.records import (
     FrameInput,
     address_sub,
     assemble,
+    roland_model,
     validate_record,
 )
 
@@ -253,13 +254,41 @@ class TestAssemblyIssues:
 
 
 class TestClassification:
-    def test_other_roland_model_is_named_with_its_model_id(self):
-        frame = dt1_frame((0x30, 0, 0, 0), bytes(4), model=(0x6A, 0x12))
+    def test_a_one_byte_model_is_not_read_as_two(self):
+        # The JV-1080's model is 6A and the 12 after it is the command.
+        frame = jv_dt1_frame((0x11, 0, 0, 0), bytes(4))
+        assert roland_model(frame) == b"\x6a"
         result = assemble(inputs([frame]))
         assert result.other_roland == 1
         assert result.records == ()
         assert categories(result) == ["unsupported"]
-        assert "6A" in result.issues[0].detail
+        detail = result.issues[0].detail
+        assert "model 6A" in detail and "6A 12" not in detail
+        assert "JV-1080 Owner's Manual p. 149" in detail
+
+    def test_the_xv_model_is_still_two_bytes(self):
+        frame = dt1_frame((0x30, 0, 0, 0), bytes(4))
+        assert roland_model(frame) == b"\x00\x10"
+
+    def test_every_frame_of_one_model_is_one_issue(self):
+        frames = [jv_dt1_frame((0x11, n, 0, 0), bytes(4)) for n in range(5)]
+        result = assemble(inputs(frames))
+        assert result.other_roland == 5
+        assert len(result.issues) == 1
+        assert result.issues[0].detail.startswith("5 frame(s) of Roland model 6A")
+        assert result.issues[0].location == "frame 0"
+
+    def test_two_foreign_models_are_two_issues(self):
+        frames = [
+            jv_dt1_frame((0x11, 0, 0, 0), bytes(4)),
+            dt1_frame((0x30, 0, 0, 0), bytes(4), model=(0, 0x6B)),
+        ]
+        result = assemble(inputs(frames))
+        assert result.other_roland == 2
+        assert [i.detail.split(" of ")[1][:12] for i in result.issues] == [
+            "Roland model",
+            "Roland model",
+        ]
 
     def test_other_roland_two_byte_model(self):
         frame = dt1_frame((0x30, 0, 0, 0), bytes(4), model=(0, 0x6B))

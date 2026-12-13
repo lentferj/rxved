@@ -42,13 +42,54 @@ import contextlib
 import os
 from typing import Any
 
+from textual.app import ComposeResult
+
 from rxved.picker import FilePickerScreen
 from rxved.screens import ConfirmScreen
+from vinsynlib.ui.hints import KeyHints
 from vinsynlib.ui.library import LibraryScreen, SourceRow, markup_escape
 from xv import importer
 from xv import syxdb as libdb
 
-__all__ = ["XvLibraryScreen"]
+__all__ = ["LIBRARY_KEY_HINTS", "XvLibraryScreen"]
+
+#: The keys this screen answers, for its legend. The shared screen binds them
+#: but never shows them, and the application has no Footer. Only keys that do
+#: something here are listed: ``i`` (send) and ``a`` (auto-preview) are bound
+#: by the shared screen and refuse on this one, and advertising a key that
+#: only refuses is worse than saying nothing. ``tests/test_library_legend.py``
+#: checks every entry against the bindings.
+LIBRARY_KEY_HINTS: tuple[str, ...] = (
+    "↑↓ move",
+    "I import file",
+    "c capture bank",
+    "l preview",
+    "w arm preview",
+    "p auto-play",
+    "f favourite",
+    "* rating",
+    "t tags",
+    "n note",
+    "/ search",
+    "V rating filter",
+    "v view",
+    "s sort",
+    "D dedupe",
+    "E erase",
+    "esc/q close",
+)
+
+
+class _LibraryLegend(KeyHints):
+    """The library's legend: all of it, with no pointer to a help screen.
+
+    The library has no help screen of its own to point at, so the cap is the
+    line count of the whole list at a narrow width rather than two lines and
+    a ``? for all keys`` that leads nowhere.
+    """
+
+    MAX_LINES = 4
+    MORE = "…"
 
 
 def _escape(text: str) -> str:
@@ -74,8 +115,37 @@ def _rows(source: importer.ImportSource, path: str) -> list[SourceRow]:
     return rows
 
 
+def _nothing_imported(source: importer.ImportSource, path: str) -> str:
+    """Why a file gave no records, said once and plainly.
+
+    Not "could not read import source": the file was read, and what is in it
+    is not XV-2020 data. The first issue carries the reason (one per foreign
+    model, never one per frame), and a converted ``.xvl`` beside the file is
+    named as a suggestion.
+    """
+    name = os.path.basename(path)
+    if source.issues:
+        message = f"{name}: nothing imported. {source.issues[0].detail}"
+        if len(source.issues) > 1:
+            message += f" (and {len(source.issues) - 1} more issue(s))"
+    else:
+        message = f"{name}: nothing imported; no XV-2020 records in it."
+    hint = importer.sibling_hint(path)
+    return f"{message} Note: {hint}." if hint else message
+
+
 class XvLibraryScreen(LibraryScreen):
     """The shared browser with a file picker and an asynchronous capture."""
+
+    # The shared dialog fills the screen; leave the legend the lines it needs.
+    DEFAULT_CSS = """
+    XvLibraryScreen > Vertical#library-dialog { height: 1fr; }
+    XvLibraryScreen _LibraryLegend { height: auto; }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield from super().compose()
+        yield _LibraryLegend(LIBRARY_KEY_HINTS)
 
     def __init__(
         self,
@@ -201,12 +271,8 @@ class XvLibraryScreen(LibraryScreen):
         self._remember_folder(path)
         rows = _rows(source, path)
         if not rows:
-            reason = f"{path}: no native XV records found"
-            if source.issues:
-                first = source.issues[0]
-                reason += f" ({len(source.issues)} issue(s), first: "
-                reason += f"{first.location}: {first.detail})"
-            self.stage_import(error=_escape(reason))
+            self.stage_import()
+            self.say(_escape(_nothing_imported(source, path)), refused=True)
             return
         if source.issues:
             self._ask_partial(source, rows)

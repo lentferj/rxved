@@ -658,3 +658,38 @@ class TestOfflineCommandsOpenNoPort:
         monkeypatch.setattr(cli, "_build_bridge", refuse)
         # --scan would be meaningless offline; it must change nothing.
         assert cli.main(["--scan", "db-list", "--db", str(tmp_path / "x.db")]) == 0
+
+
+class TestXvlAndJv:
+    def test_an_xvl_is_imported_with_its_position_as_the_slot(
+        self, tmp_path: Path
+    ) -> None:
+        bodies = [
+            fx.record_for("patch", name=f"Invented {n}", seed=n) for n in range(3)
+        ]
+        source = tmp_path / "set.xvl"
+        source.write_bytes(fx.xvl_file(bodies))
+        target = tmp_path / "lib.db"
+        assert cli.main(["db-import", str(source), "--db", str(target)]) == 0
+        got = rows(target)
+        assert [(r.source_kind, r.source_label, r.source_slot) for r in got] == [
+            ("xvl", "XVL", 1),
+            ("xvl", "XVL", 2),
+            ("xvl", "XVL", 3),
+        ]
+
+    def test_a_jv_file_is_one_line_and_names_the_xvl_beside_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        jv = tmp_path / "jv.syx"
+        jv.write_bytes(
+            b"".join(fx.jv_dt1_frame((0x11, n, 0, 0), bytes(4)) for n in range(40))
+        )
+        (tmp_path / "set.xvl").write_bytes(fx.xvl_file([fx.record_for("patch")]))
+        target = tmp_path / "lib.db"
+        assert cli.main(["db-import", str(jv), "--db", str(target)]) == 1
+        err = capsys.readouterr().err
+        assert err.count("frame(s) of Roland model 6A") == 1
+        assert "40 frame(s)" in err
+        assert "note: an XV Librarian library (.xvl)" in err and "set.xvl" in err
+        assert not target.exists()

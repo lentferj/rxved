@@ -1299,3 +1299,57 @@ the temporary patch area is what PATCH mode plays, and whether a load is
 audible in PERFORM mode has not been tried. The fixed audition phrase is
 played on the bridge's channel, so a patch whose receive channel differs
 will load and verify but not sound through that phrase.
+
+## §18 — `.xvl` libraries, and what a JV-1080 frame is (2026-12-13)
+
+**Why this was looked at.** Importing three purchased soundsets failed. Each
+download carried a JV-1080 `.syx` and an XV `.xvl` of the same patches, and
+rxved refused both: the `.syx` as "model 6A 12" and the `.xvl` by name.
+
+**The `.xvl` format is measured, not documented.** Roland publishes no
+specification; the shape below is read from three real files (a 128-entry, a
+65-entry and a 38-entry patch library) and from nothing else:
+
+- a 160-byte header: `XVLibrarianFile0000`, space padded, then the entry count
+  as a big-endian 32-bit number at 0x20 (`0x80`, `0x41`, `0x26` in the three);
+- `count` entries of 2,040 bytes: a 4-byte big-endian length (2,036 in every
+  entry seen), a 948-byte patch in the block order of `xv.layouts`, and a
+  1,088-byte tail that is seven-bit throughout and holds no text. The tail's
+  meaning is unknown and it is not imported;
+- the file size is exactly 160 + 2,040 x count in all three.
+
+**The evidence that the 948 bytes are XV patches, not something shaped like
+them:** every body passes `validate_record`, and 65 of the 128 entries of one
+file are byte-for-byte identical, as whole 948-byte records, to patches read
+off the owner's own XV-2020 with `db-capture` -- the same 65 are in the
+"best of" file. So the file stores finished XV-2020 records.
+
+**What it does not establish.** Whether a rhythm or performance library has
+the same header (no sample), what the tail is, and whether a file from
+another Librarian version differs: the version string `0000` is the only one
+seen, and anything else is refused.
+
+**What a JV-1080 frame is.** From the JV-1080 Owner's Manual (Roland, 1994),
+Roland Exclusive messages and address map, pp. 149-153: the model ID is the
+single byte `6A`; a patch is a Common block of 72 bytes and four Tone blocks
+of 129; the temporary patch is `03 00 00 00` and user patch 1 is
+`11 00 00 00`. The XV-2020's Common is 79 bytes and its Tones 137, with the
+effects in separate blocks, so the two cannot be related by changing a
+header. A frame reads as `F0 41 dev 6A 12 <address> <data> sum F7`: the
+`12` after `6A` is the command, which is what the old "6A 12" named as if it
+were part of the model.
+
+**What the Roland software does with JV data.** Tried by the owner in the XV
+Librarian on 2026-12-13: Import SMF of a known XV file worked; Import SMF
+of a JV-format `.MID`, and Open SVD File of an XP-format `.SVD`, both
+failed. Its manual and strings name no JV or XP model and its MIDI model ID is
+`00 10` only. So the Librarian does not convert JV data. The JV-1080 manual
+(p. 31) says the JV-1080 itself converts JV-80/880/90/1000 card data, which
+shows Roland built converters into later models; it does not say the XV-2020
+converts JV-1080 data, and nothing here has tried that on the unit.
+
+**Consequences in the code.** A model ID is read as leading zero bytes plus one
+(`xv.records.roland_model`); foreign frames are reported once per model with a
+count; `.xvl` patch libraries are imported with the entry number as the slot
+and `XVL` as the label; a refused file names an `.xvl` beside it. All three
+purchased soundsets import through their `.xvl`.

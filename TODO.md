@@ -186,9 +186,12 @@ WRITE stores into user memory. That is item 11.
 streams (`.syx`), Standard MIDI Files (`.mid`, `MThd`) and MidiQuest
 containers (`.sqs`, through vinsynlib). See `docs/LIBRARY.md`.
 
-What remains open: Roland XV Librarian `.xvl` and `SVD` containers are still
-not read — their format is unknown and they carry no embedded SysEx
-frames, so there is nothing to reassemble. `.syx`/`.mid`/`.sqs` are done.
+**`.xvl` patch libraries are read** (2026-12-13), in the shape measured on
+three real files (`docs/RESOLUTION_NOTES.md` §18). Still open: the meaning of
+the 1,088 bytes after each patch (not imported), `.xvl` libraries of
+rhythm sets and performances (no sample, so no measured entry width), and
+the `SVD` container, which carries no SysEx frames and is refused by name.
+`.syx`/`.mid`/`.sqs`/`.xvl` are done.
 
 ## 9. The per-platform data directory is untested off Linux
 

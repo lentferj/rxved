@@ -270,6 +270,74 @@ class TestImport:
             store.close()
 
 
+class TestImportOfWhatIsNotXv:
+    async def _pick(self, tmp_path: Path, downs: int) -> tuple[str, int]:
+        config_path = tmp_path / "config.toml"
+        xv_settings.save_ui_state("import_dir", str(tmp_path), str(config_path))
+        store = libdb.store(":memory:")
+        app, favorites = _build(
+            tmp_path, config_path=str(config_path), library_store=store
+        )
+        try:
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                await pilot.press("I")
+                await _until(pilot, lambda: not isinstance(app.screen, XvLibraryScreen))
+                await pilot.press(*(["down"] * downs), "enter")
+                await _until(pilot, lambda: isinstance(app.screen, XvLibraryScreen))
+                await pilot.pause()
+                return str(screen.query_one("#library-status", Static).render()), (
+                    store.count()
+                )
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_a_jv_file_says_what_it_is_once_and_points_at_the_xvl(
+        self, tmp_path: Path
+    ) -> None:
+        frames = [fx.jv_dt1_frame((0x11, n, 0, 0), bytes(4)) for n in range(6)]
+        (tmp_path / "jv.syx").write_bytes(b"".join(frames))
+        (tmp_path / "set.xvl").write_bytes(fx.xvl_file([fx.record_for("patch")]))
+        # Rows: parent, then .syx before .xvl.
+        text, count = await self._pick(tmp_path, downs=1)
+        assert count == 0
+        assert "jv.syx: nothing imported" in text
+        assert "6 frame(s) of Roland model 6A" in text
+        assert "6A 12" not in text and "could not read" not in text
+        assert "set.xvl" in text
+
+    async def test_an_xvl_is_imported_like_any_other_file(self, tmp_path: Path) -> None:
+        bodies = [
+            fx.record_for("patch", name=f"Invented {n}", seed=n) for n in range(2)
+        ]
+        (tmp_path / "set.xvl").write_bytes(fx.xvl_file(bodies))
+        config_path = tmp_path / "config.toml"
+        xv_settings.save_ui_state("import_dir", str(tmp_path), str(config_path))
+        store = libdb.store(":memory:")
+        app, favorites = _build(
+            tmp_path, config_path=str(config_path), library_store=store
+        )
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                await pilot.press("I")
+                await _until(pilot, lambda: not isinstance(app.screen, XvLibraryScreen))
+                await pilot.press("down", "enter")
+                await _until(pilot, lambda: isinstance(app.screen, ChoiceScreen))
+                await pilot.press("down", "enter")
+                await _until(pilot, lambda: store.count() == 2)
+                got = store.list_records()
+                assert [(r.name, r.source_kind, r.source_label) for r in got] == [
+                    ("Invented 0", "xvl", "XVL"),
+                    ("Invented 1", "xvl", "XVL"),
+                ]
+                assert [r.source_slot for r in got] == [1, 2]
+        finally:
+            favorites.close()
+            store.close()
+
+
 class TestCapture:
     async def test_capture_of_r_user_stages_with_device_provenance(
         self, tmp_path: Path

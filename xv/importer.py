@@ -29,8 +29,10 @@ Dispatch is by content, never by suffix:
   assembled;
 * a MidiQuest ``LIST`` container goes through :mod:`vinsynlib.sysex`;
 * a first byte of ``F0`` is a raw SysEx stream;
-* ``XVLibrarianFile`` and ``SVD0`` are recognised containers this build
-  does not read, refused by name; anything else is an unknown container.
+* ``XVLibrarianFile`` is a Roland XV Librarian patch library, read by
+  :func:`_read_xvl` (measured, not specified: see its docstring);
+* ``SVD0`` is a recognised container this build does not read, refused by
+  name; anything else is an unknown container.
 
 Every source's frames are handed to :func:`xv.records.assemble` exactly
 once, so records may complete across segments (a bank boundary in an
@@ -41,17 +43,19 @@ and never modified.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 from vinsynlib import sysex
 
-from xv import records, smf
+from xv import layouts, records, smf
 
 __all__ = [
     "ImportIssue",
     "ImportSource",
     "ImportedRecord",
     "read_import",
+    "sibling_hint",
 ]
 
 #: A Standard MIDI File announces itself with this chunk id.
@@ -62,6 +66,20 @@ _SYSEX_START = b"\xf0"
 #: Recognised containers this build refuses by name, before any other work.
 _XVL_MAGIC = b"XVLibrarianFile"
 _SVD_MAGIC = b"SVD0"
+
+#: The ``.xvl`` shape, **measured** on three files (one 128-entry, one 65-entry
+#: and one 38-entry patch library) and not taken from any Roland document:
+#: a 160-byte header -- ``XVLibrarianFile0000`` padded with spaces, the entry
+#: count as a big-endian 32-bit number at 0x20 -- then ``count`` entries of 2,040
+#: bytes. An entry is a 4-byte big-endian length (2,036 in every entry seen),
+#: the 948-byte patch in ``xv.layouts`` block order, and 1,088 further bytes
+#: whose meaning is unknown and which are not imported.
+_XVL_HEADER = 160
+_XVL_COUNT_AT = 0x20
+_XVL_ENTRY = 2040
+_XVL_ENTRY_LENGTH = 2036
+_XVL_VERSION = b"0000"
+_XVL_VERSION_AT = len(_XVL_MAGIC)
 _SVD_OFFSET = 2
 
 
@@ -109,6 +127,10 @@ class ImportSource:
     native_bodies: int = 0
     mixed_bodies: int = 0
     dropped: int = 0
+    #: Bytes of a container that were read past and not imported, because
+    #: their meaning is not known (an ``.xvl`` entry's tail). Not an issue:
+    #: nothing was refused, but the report says how much was left behind.
+    ignored: int = 0
 
 
 @dataclass
@@ -299,11 +321,116 @@ def _read_sqs(path: str, data: bytes) -> ImportSource:
     )
 
 
+def _read_xvl(path: str, data: bytes) -> ImportSource:
+    """A Roland XV Librarian patch library, entry by entry.
+
+    The format is **measured** (see ``_XVL_HEADER``), so what was measured is
+    all that is accepted: the version, a file size equal to the header plus
+    ``count`` whole entries, and an entry length of 2,036. Anything else is
+    refused by name rather than guessed at -- a rhythm or performance library
+    would have another entry width, and reading it as patches would store
+    wrong bytes under a right-looking name.
+
+    Each entry's first 948 bytes are one patch, checked by the same
+    ``validate_record`` every other path uses. The 1,088 bytes after it are
+    not imported; ``ImportSource.ignored`` says how many were left.
+    """
+    if len(data) < _XVL_HEADER:
+        raise ValueError(
+            f"XV Librarian file is {len(data)} bytes; its header alone is {_XVL_HEADER}"
+        )
+    version = data[_XVL_VERSION_AT : _XVL_VERSION_AT + len(_XVL_VERSION)]
+    if version != _XVL_VERSION:
+        raise ValueError(
+            f"XV Librarian file version {version!r} is not one this build has "
+            f"measured ({_XVL_VERSION!r})"
+        )
+    count = int.from_bytes(data[_XVL_COUNT_AT : _XVL_COUNT_AT + 4], "big")
+    expected = _XVL_HEADER + count * _XVL_ENTRY
+    if len(data) != expected:
+        raise ValueError(
+            f"XV Librarian file declares {count} entries, so {expected} bytes, but "
+            f"is {len(data)}; only patch libraries ({_XVL_ENTRY} bytes per entry) "
+            "have been measured"
+        )
+    patch_bytes = layouts.LAYOUTS["patch"].total
+    records_found: list[ImportedRecord] = []
+    issues: list[ImportIssue] = []
+    for index in range(count):
+        start = _XVL_HEADER + index * _XVL_ENTRY
+        entry = data[start : start + _XVL_ENTRY]
+        location = f"entry {index + 1}"
+        length = int.from_bytes(entry[:4], "big")
+        if length != _XVL_ENTRY_LENGTH:
+            issues.append(
+                ImportIssue(
+                    location,
+                    "xvl",
+                    f"declares length {length}, not {_XVL_ENTRY_LENGTH}: not a "
+                    "patch entry as measured, not imported",
+                )
+            )
+            continue
+        body = entry[4 : 4 + patch_bytes]
+        try:
+            valid = records.validate_record(body, "patch")
+        except ValueError as exc:
+            issues.append(ImportIssue(location, "xvl", f"{exc}; not imported"))
+            continue
+        records_found.append(
+            ImportedRecord(
+                kind="patch",
+                slot=index + 1,
+                area_label="XVL",
+                body=valid,
+                first_frame_ordinal=index + 1,
+                segment=None,
+                device_byte=0,
+            )
+        )
+    return ImportSource(
+        path=path,
+        format="xvl",
+        records=tuple(records_found),
+        issues=tuple(issues),
+        foreign=0,
+        other_roland=0,
+        other_xv=0,
+        escapes=0,
+        ignored=len(records_found) * (_XVL_ENTRY - 4 - patch_bytes),
+    )
+
+
 def _read_raw(path: str, data: bytes) -> ImportSource:
     """A raw SysEx stream: one span, then one assembly."""
     tally = _Tally()
     _add_span(tally, data, None, "")
     return _assembled(path, "syx", tally)
+
+
+def sibling_hint(path: str) -> str:
+    """Name the XV Librarian libraries beside ``path``, or return nothing.
+
+    A soundset is often sold as a JV ``.syx`` *and* an XV ``.xvl`` of the same
+    patches. Pointing from the refused file to its neighbour is a suggestion
+    and nothing more: that the two hold the same sounds is not checked.
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        found = sorted(
+            name for name in os.listdir(folder) if name.lower().endswith(".xvl")
+        )
+    except OSError:
+        return ""
+    if not found:
+        return ""
+    shown = ", ".join(found[:3]) + (
+        f" and {len(found) - 3} more" if len(found) > 3 else ""
+    )
+    return (
+        f"an XV Librarian library (.xvl) sits in the same folder ({shown}); "
+        "rxved can import that"
+    )
 
 
 def read_import(path: str) -> ImportSource:
@@ -328,9 +455,12 @@ def read_import(path: str) -> ImportSource:
     if data.startswith(_SYSEX_START):
         return _read_raw(path, data)
     if data.startswith(_XVL_MAGIC):
-        raise ValueError("Roland XV Librarian (.xvl) is not read")
+        return _read_xvl(path, data)
     if data[_SVD_OFFSET : _SVD_OFFSET + len(_SVD_MAGIC)] == _SVD_MAGIC:
-        raise ValueError("Roland SVD is not read")
+        raise ValueError(
+            "Roland SVD is not read: rxved reads .syx, .mid, .sqs and .xvl "
+            "(open the SVD in Roland's XV Librarian and save it as .xvl)"
+        )
     if not data:
         raise ValueError("unknown container: the file is empty")
     raise ValueError(f"unknown container: starts with {data[:8]!r}")

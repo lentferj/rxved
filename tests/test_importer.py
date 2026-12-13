@@ -25,7 +25,13 @@ from pathlib import Path
 
 import pytest
 
-from rxved_fixtures import block_for, dt1_frame, frames_for_record, record_for
+from rxved_fixtures import (
+    block_for,
+    dt1_frame,
+    frames_for_record,
+    record_for,
+    xvl_file,
+)
 from vinsynlib import sysex
 from xv import messages as m
 from xv.importer import read_import
@@ -315,14 +321,67 @@ class TestUnsupportedModels:
         assert source.other_roland == 1
 
 
-class TestContainers:
-    def test_xvl_is_refused_by_name(self, tmp_path):
+class TestXvl:
+    def bodies(self, count=3):
+        return [record_for("patch", name=f"Invented {n}", seed=n) for n in range(count)]
+
+    def test_each_entry_is_one_patch_numbered_from_one(self, tmp_path):
+        bodies = self.bodies()
+        source = read_import(write(tmp_path, "invented.xvl", xvl_file(bodies)))
+        assert source.format == "xvl"
+        assert [r.body for r in source.records] == bodies
+        assert [(r.kind, r.slot, r.area_label) for r in source.records] == [
+            ("patch", 1, "XVL"),
+            ("patch", 2, "XVL"),
+            ("patch", 3, "XVL"),
+        ]
+        assert source.issues == ()
+
+    def test_the_tail_is_left_and_counted(self, tmp_path):
+        source = read_import(write(tmp_path, "invented.xvl", xvl_file(self.bodies())))
+        # 1,088 bytes per entry, and none of them is in any record.
+        assert source.ignored == 3 * 1088
+        assert all(b"\x05" * 16 not in r.body for r in source.records)
+
+    def test_an_empty_library_is_no_records_and_no_error(self, tmp_path):
+        source = read_import(write(tmp_path, "invented.xvl", xvl_file([])))
+        assert source.records == () and source.issues == ()
+
+    def test_a_short_file_is_refused_by_size(self, tmp_path):
         path = write(tmp_path, "invented.xvl", b"XVLibrarianFile0000" + bytes(8))
-        with pytest.raises(
-            ValueError, match=r"Roland XV Librarian \(\.xvl\) is not read"
-        ):
+        with pytest.raises(ValueError, match="header alone is 160"):
             read_import(path)
 
+    def test_an_unmeasured_version_is_refused(self, tmp_path):
+        path = write(
+            tmp_path, "invented.xvl", xvl_file(self.bodies(1), version=b"0001")
+        )
+        with pytest.raises(ValueError, match="not one this build has measured"):
+            read_import(path)
+
+    def test_a_size_that_does_not_match_the_count_is_refused(self, tmp_path):
+        path = write(tmp_path, "invented.xvl", xvl_file(self.bodies(2), count=3))
+        with pytest.raises(ValueError, match="declares 3 entries"):
+            read_import(path)
+
+    def test_an_entry_of_another_length_is_skipped_by_name(self, tmp_path):
+        path = write(
+            tmp_path, "invented.xvl", xvl_file(self.bodies(3), lengths=[2036, 9, 2036])
+        )
+        source = read_import(path)
+        assert [r.slot for r in source.records] == [1, 3]
+        assert [(i.location, i.category) for i in source.issues] == [("entry 2", "xvl")]
+        assert "declares length 9" in source.issues[0].detail
+
+    def test_an_eight_bit_body_is_skipped_by_name(self, tmp_path):
+        bodies = self.bodies(2)
+        bodies[0] = b"\x80" + bodies[0][1:]
+        source = read_import(write(tmp_path, "invented.xvl", xvl_file(bodies)))
+        assert [r.slot for r in source.records] == [2]
+        assert "seven-bit" in source.issues[0].detail
+
+
+class TestContainers:
     def test_svd_is_refused_by_name(self, tmp_path):
         path = write(tmp_path, "invented.svd", b"\x00\x00SVD0" + bytes(8))
         with pytest.raises(ValueError, match="Roland SVD is not read"):

@@ -19,7 +19,7 @@
 """A keyboard file chooser for the library's import.
 
 Ported from emorphed's reviewed picker, with the priority suffixes adapted
-to the containers rxved imports (``.syx``, ``.mid``, ``.sqs``). The
+to the containers rxved imports (``.syx``, ``.mid``, ``.sqs``, ``.xvl``). The
 family's pickers are table-and-pane screens driven by arrows and ``enter``;
 this is the same shape without a mouse. The navigation keys are few on
 purpose:
@@ -54,7 +54,7 @@ from vinsynlib.ui.library import markup_escape
 __all__ = ["FilePickerScreen"]
 
 #: Suffixes worth showing first, in the order the library understands them.
-PRIORITY_SUFFIXES = (".syx", ".mid", ".sqs")
+PRIORITY_SUFFIXES = (".syx", ".mid", ".sqs", ".xvl")
 
 #: The row that goes one directory up, written as a name no real entry has.
 PARENT_ROW = ".."

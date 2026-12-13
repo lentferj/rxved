@@ -83,7 +83,7 @@ class TestThePicker:
     async def test_priority_suffixes_first_and_everything_visible(
         self, tree: Path
     ) -> None:
-        assert PRIORITY_SUFFIXES == (".syx", ".mid", ".sqs")
+        assert PRIORITY_SUFFIXES == (".syx", ".mid", ".sqs", ".xvl")
         app = Host(str(tree))
         async with app.run_test() as pilot:
             await pilot.pause()

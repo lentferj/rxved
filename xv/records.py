@@ -60,7 +60,9 @@ __all__ = [
     "Issue",
     "Record",
     "address_sub",
+    "KNOWN_MODELS",
     "assemble",
+    "roland_model",
     "validate_record",
 ]
 
@@ -180,6 +182,35 @@ class _Decoded:
     address: Address = (0, 0, 0, 0)
     data: bytes = b""
     detail: str = ""
+    model: str = ""
+
+
+#: Models other than the XV-2020 that have been seen, and where each is
+#: documented. Hex is always shown; a name is shown only for what a Roland
+#: document of the owner's own says. ``6A`` is the JV-1080's model ID: "The
+#: model ID of the JV-1080 is 6AH" (JV-1080 Owner's Manual, Roland, 1994,
+#: p. 149, and the address map on p. 150). One byte, where the XV-2020's is two.
+KNOWN_MODELS: dict[str, str] = {
+    "6A": "the JV-1080's model ID (JV-1080 Owner's Manual p. 149)",
+}
+
+
+def roland_model(frame: bytes) -> bytes:
+    """The model ID of a Roland frame: zero extension bytes, then one more.
+
+    ``00 10`` (XV-2020) is two bytes and ``6A`` (JV-1080) is one, so the
+    command byte is not at a fixed offset. Reading two bytes for every model
+    reported the JV-1080 as "6A 12", which names the Data Set 1 command as if
+    it were part of the model.
+    """
+    end = 3
+    while end < min(len(frame) - 1, 6) and frame[end] == 0:
+        end += 1
+    return bytes(frame[3 : end + 1])
+
+
+def _hex(data: bytes) -> str:
+    return " ".join(f"{byte:02X}" for byte in data)
 
 
 def _decode(frame: bytes) -> _Decoded:
@@ -196,15 +227,9 @@ def _decode(frame: bytes) -> _Decoded:
         return _Decoded("foreign")
     if frame[1] != messages.ROLAND_ID:
         return _Decoded("foreign")
-    model = (frame[3], frame[4])
-    if model != messages.MODEL_ID:
-        return _Decoded(
-            "other_roland",
-            detail=(
-                f"unsupported Roland model {model[0]:02X} {model[1]:02X}: "
-                "a different layout, not reinterpreted as an XV-2020 record"
-            ),
-        )
+    model = roland_model(frame)
+    if model != bytes(messages.MODEL_ID):
+        return _Decoded("other_roland", model=_hex(model))
     if frame[5] != messages.CMD_DT1:
         return _Decoded("other_xv")
     if len(frame) < 12:
@@ -395,6 +420,37 @@ def _add_candidate(
     )
 
 
+def _unsupported_detail(model: str, count: int) -> str:
+    """One sentence for every frame of one foreign model, never one per frame."""
+    named = KNOWN_MODELS.get(model)
+    who = f"Roland model {model}" + (f", {named}" if named else "")
+    return (
+        f"{count} frame(s) of {who}, not the XV-2020's 00 10: a different "
+        "record layout that is not reinterpreted. None of them was imported."
+    )
+
+
+def _closing_issues(
+    other_models: dict[str, tuple[int, str]],
+    partials: dict[tuple[str, Address], _Partial],
+) -> list[Issue]:
+    """What is only known once the stream ends: foreign models, open records."""
+    out = [
+        Issue(first, "unsupported", _unsupported_detail(model, count))
+        for model, (count, first) in other_models.items()
+    ]
+    for partial in sorted(partials.values(), key=lambda item: item.first_ordinal):
+        out.append(
+            Issue(
+                partial.first_location,
+                "incomplete",
+                f"{partial.describe()}: incomplete record, missing "
+                + ", ".join(partial.missing_labels()),
+            )
+        )
+    return out
+
+
 def assemble(inputs: Iterable[FrameInput]) -> Assembly:
     """Assemble whole records from a stream of frames, in input order.
 
@@ -408,6 +464,7 @@ def assemble(inputs: Iterable[FrameInput]) -> Assembly:
     foreign = 0
     other_roland = 0
     other_xv = 0
+    other_models: dict[str, tuple[int, str]] = {}
     partials: dict[tuple[str, Address], _Partial] = {}
     for inp in inputs:
         decoded = _decode(bytes(inp.frame))
@@ -416,7 +473,8 @@ def assemble(inputs: Iterable[FrameInput]) -> Assembly:
             continue
         if decoded.status == "other_roland":
             other_roland += 1
-            issues.append(Issue(inp.location, "unsupported", decoded.detail))
+            count, first = other_models.get(decoded.model, (0, inp.location))
+            other_models[decoded.model] = (count + 1, first)
             continue
         if decoded.status == "other_xv":
             other_xv += 1
@@ -442,15 +500,7 @@ def assemble(inputs: Iterable[FrameInput]) -> Assembly:
         record = _add_candidate(inp, decoded, located, partials, issues)
         if record is not None:
             records.append(record)
-    for partial in sorted(partials.values(), key=lambda item: item.first_ordinal):
-        issues.append(
-            Issue(
-                partial.first_location,
-                "incomplete",
-                f"{partial.describe()}: incomplete record, missing "
-                + ", ".join(partial.missing_labels()),
-            )
-        )
+    issues.extend(_closing_issues(other_models, partials))
     return Assembly(
         records=tuple(records),
         issues=tuple(issues),

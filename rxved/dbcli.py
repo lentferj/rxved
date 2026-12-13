@@ -235,8 +235,17 @@ def _report_issues(source: importer.ImportSource, *, limit: int = ISSUE_LIMIT) -
         extra.append(f"{source.mixed_bodies} mixed SQS bod(ies)")
     if source.dropped:
         extra.append(f"{source.dropped} dropped SQS byte(s)")
+    if source.ignored:
+        extra.append(
+            f"{source.ignored} byte(s) after the patches not imported "
+            "(their meaning is unknown)"
+        )
     if extra:
         print(f"  also: {', '.join(extra)}", file=sys.stderr)
+    if source.other_roland and not source.records:
+        hint = importer.sibling_hint(source.path)
+        if hint:
+            print(f"  note: {hint}", file=sys.stderr)
 
 
 def _kind_filter(

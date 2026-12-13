@@ -23,7 +23,7 @@ open.
 
 The library holds native XV-2020 user-memory records. You can:
 
-- import soundset files (`.syx`, `.mid`, `.sqs`); a file this build
+- import soundset files (`.syx`, `.mid`, `.sqs`, `.xvl`); a file this build
   cannot read is refused by name and the rest of the batch is still
   imported, with exit code 1;
 - capture the `USER`, `R-USER` and `P-USER` banks silently, with
@@ -55,9 +55,9 @@ send from the main thread), auditioning a rhythm set or a performance (no
 temporary area exists for either), restoring the edit buffer a preview
 replaced, sending from the TUI; restoring a performance from the
 library; any write to the temporary
-areas as a form of storage; preset and SRX "capture"; Roland XV Librarian
-(`.xvl`) and `SVD` containers; JV-1080/2080-format data (model `6A`) and
-other model IDs such as `00 6B`; splitting or reassembling one block
+areas as a form of storage; preset and SRX "capture"; the Roland `SVD`
+container; `.xvl` libraries of anything but patches; JV-1080-format data
+(model `6A`) and other model IDs such as `00 6B`; splitting or reassembling one block
 across several DT1 frames; export, bank building and dependency
 relocation; a new SQLite schema.
 
@@ -125,15 +125,33 @@ its own gated wave.
   almost entirely inside SMF files, so this is required rather than
   optional. Delta times are not interpreted.
 - **`.sqs` containers**, through `vinsynlib.sysex`.
+- **`.xvl` patch libraries** (`XVLibrarianFile`), the Roland XV Librarian's
+  own file. The format is **measured, not documented**: a 160-byte header,
+  then 2,040-byte entries each holding one 948-byte patch and 1,088 bytes
+  whose meaning is unknown and that are not imported. The size must equal
+  the header plus the declared count of whole entries and every entry's
+  declared length must be 2,036, or the file (or that entry) is refused by
+  name. Each patch is checked like any other record. Entries are numbered
+  from 1 as the stored slot, under the label `XVL`: a position in the
+  library, not a unit slot. Only patch libraries have been measured; a
+  rhythm or performance library has another entry width and is refused by
+  its size. See `docs/RESOLUTION_NOTES.md` §18.
 
 Refused by name, before any database is opened:
 
-- `XVLibrarianFile` (`.xvl`) — "Roland XV Librarian (.xvl) is not read";
-- `SVD0` at offset 2 (`SVD`) — "Roland SVD is not read".
+- `SVD0` at offset 2 (`SVD`) — "Roland SVD is not read", with the way
+  round it (open it in Roland's XV Librarian and save as `.xvl`). The
+  Librarian does not open XP-series SVD files either, so that route only
+  works for SVD files it accepts.
 
-JV-1080/2080-format data (model `6A`) and other model IDs such as
-`00 6B` are refused as a named unsupported issue that includes the model
-ID; there is no conversion. Split or partial blocks are never reassembled:
+Data of **another Roland model** is refused as one named issue per model,
+never one per frame: "640 frame(s) of Roland model 6A, the JV-1080's model
+ID (JV-1080 Owner's Manual p. 149), not the XV-2020's 00 10". A Roland model
+ID is any leading `00` bytes plus one more, so the JV-1080's is the single
+byte `6A` and the XV-2020's the two bytes `00 10`; the byte after is the
+command. When a refused file has an `.xvl` beside it, the report names it as
+a suggestion (that the two hold the same sounds is not checked). There is no
+conversion. Split or partial blocks are never reassembled:
 an off-boundary offset or a wrong-sized block is a named issue.
 
 ## Command line
@@ -195,11 +213,18 @@ opened lazily and cached: owned when the app opens it, borrowed when
 injected; a demo with no `--db` uses `:memory:`; `on_unmount` closes an
 owned store, and `close_library()` is idempotent.
 
-- `I`: file picker (`.syx`, `.mid`, `.sqs` first);
-- `c`: capture;
-- `D`: dedupe;
-- `E`: erase;
-- `i`, `l`, `a`, `p`, `w`: refused plainly, nothing persisted.
+The screen shows its own key legend along the bottom, so the keys need not be
+remembered. It lists only keys that do something here, and a test checks every
+entry against the real bindings:
+
+- `I`: file picker (`.syx`, `.mid`, `.sqs`, `.xvl` first);
+- `c`: capture; `D`: dedupe; `E`: erase;
+- `w` arms previews, `l` loads the highlighted patch into the edit buffer,
+  `p` auditions it (see "Pre-listen" in `docs/RESOLUTION_NOTES.md` §17);
+- `f`, `*`, `t`, `n`, `/`, `V`, `v`, `s`: favourite, rating, tags, note,
+  search, rating filter, view, sort;
+- `i` (send) and `a` (auto-preview): refused plainly, nothing persisted, and
+  therefore not in the legend.
 
 The capture modal owns the keys while it is open, and app keys do not fire
 under it. The store is owned/borrowed and closes on unmount.

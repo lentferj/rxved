@@ -31,6 +31,13 @@ xv/messages.py
     "XV-2020 Owner's Manual", Roland Corporation, 2003.
     MIDI Implementation chapter, pp. 140-146.
 
+xv/records.py (the JV-1080 model ID)
+  The JV-1080's model ID, 6AH, is named where a foreign frame is refused. It
+  is transcribed as data from Roland's own documentation:
+
+    "JV-1080 Owner's Manual", Roland Corporation, 1994.
+    Roland Exclusive messages, p. 149; parameter address map, p. 150.
+
 xv/banks.py
   The Bank Select MSB / LSB / Program Change map for the internal banks is
   transcribed from the same manual (pp. 40-41 and p. 136).

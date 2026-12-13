@@ -32,7 +32,9 @@ __all__ = [
     "block_for",
     "dt1_frame",
     "frames_for_record",
+    "jv_dt1_frame",
     "record_for",
+    "xvl_file",
 ]
 
 
@@ -138,6 +140,52 @@ def dt1_frame(
         + bytes(payload)
         + bytes((messages.checksum(payload), messages.SYSEX_END))
     )
+
+
+def jv_dt1_frame(
+    base: tuple[int, int, int, int],
+    data: bytes,
+    *,
+    device: int = 0x10,
+) -> bytes:
+    """One invented DT1 frame in the JV-1080's shape: a one-byte model, ``6A``.
+
+    The JV-1080 Owner's Manual (p. 149) gives its model ID as one byte, where the
+    XV-2020's is two, so the command byte sits one place earlier.
+    """
+    payload = list(messages.pack_address(base)) + [int(byte) for byte in data]
+    return (
+        bytes((messages.SYSEX_START, messages.ROLAND_ID, device, 0x6A, 0x12))
+        + bytes(payload)
+        + bytes((messages.checksum(payload), messages.SYSEX_END))
+    )
+
+
+def xvl_file(
+    bodies: list[bytes],
+    *,
+    lengths: list[int] | None = None,
+    version: bytes = b"0000",
+    count: int | None = None,
+    tail_byte: int = 0x05,
+) -> bytes:
+    """An invented ``.xvl`` patch library, in the shape measured on real ones.
+
+    A 160-byte header (``XVLibrarianFile`` + version, space padded, the entry
+    count big-endian at 0x20) and 2,040-byte entries: a 4-byte length (2,036),
+    the 948-byte patch, and a 1,088-byte tail of one repeated invented byte.
+    """
+    header = bytearray(b"XVLibrarianFile" + version)
+    header.extend(b" " * (0x20 - len(header)))
+    header.extend((len(bodies) if count is None else count).to_bytes(4, "big"))
+    header.extend(bytes(160 - len(header)))
+    out = bytearray(header)
+    for index, body in enumerate(bodies):
+        length = 2036 if lengths is None else lengths[index]
+        out.extend(length.to_bytes(4, "big"))
+        out.extend(body)
+        out.extend(bytes((tail_byte,)) * (2036 - len(body)))
+    return bytes(out)
 
 
 def frames_for_record(

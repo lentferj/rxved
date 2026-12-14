@@ -544,13 +544,13 @@ class TestDestinationRead:
                     "1",
                     _NAMES[0],
                     "—",
-                    "free",
+                    "unassigned",
                 ]
                 assert [str(cell) for cell in source.get_row_at(1)] == [
                     "2",
                     _NAMES[1],
                     "—",
-                    "free",
+                    "unassigned",
                 ]
                 assert [str(cell) for cell in slots.get_row_at(0)] == [
                     "1",
@@ -574,7 +574,7 @@ class TestDestinationRead:
                     "2",
                     _NAMES[1],
                     "2",
-                    "write",
+                    "overwrite",
                 ]
                 assert [str(cell) for cell in slots.get_row_at(0)] == [
                     "1",
@@ -763,7 +763,7 @@ class TestLoadFile:
                     "1",
                     _NAMES[2],
                     "—",
-                    "free",
+                    "unassigned",
                 ]
                 assert [str(cell) for cell in slots.get_row_at(0)] == [
                     "1",

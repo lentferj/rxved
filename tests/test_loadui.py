@@ -33,7 +33,12 @@ from textual.widgets import DataTable, Static
 
 import rxved_fixtures as fx
 from xv.importplan import Snapshot, SourceItem, plan_map
-from rxved.loadui import LoadFenceScreen, LoadMapScreen, MappingChoice
+from rxved.loadui import (
+    LoadFenceScreen,
+    LoadMapScreen,
+    MappingChoice,
+    holds_real_program,
+)
 
 
 def _item(kind: str = "patch", name: str = "Quartz Pot", seed: int = 1) -> SourceItem:
@@ -79,6 +84,47 @@ def _status(screen: LoadMapScreen) -> str:
     return str(status.render())
 
 
+def _cell_style(cell: Any) -> str:
+    """The styles on a table cell: its Text style plus any span styles."""
+    parts = [str(getattr(cell, "style", "") or "")]
+    parts.extend(str(span.style) for span in getattr(cell, "spans", []) or [])
+    return " ".join(part for part in parts if part)
+
+
+def _span_styles_covering(rendered: Any, needle: str) -> list[str]:
+    """The span styles covering the first occurrence of ``needle``."""
+    plain = str(rendered)
+    start = plain.index(needle)
+    end = start + len(needle)
+    return [
+        str(span.style)
+        for span in getattr(rendered, "spans", [])
+        if span.start < end and start < span.end
+    ]
+
+
+class TestHoldsRealProgram:
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("", False),
+            ("   ", False),
+            ("INIT PATCH", False),
+            ("init patch", False),
+            ("INIT RHYTHM", False),
+            ("INIT PERFORM", False),
+            ("INIT", False),
+            ("  INIT PATCH  ", False),
+            ("unknown", True),
+            ("Quartz Pot", True),
+            ("Reinit Pad", True),
+            ("INITIAL", True),
+        ],
+    )
+    def test_holds_real_program(self, name: str, expected: bool) -> None:
+        assert holds_real_program(name) is expected
+
+
 class TestLoadMapScreenConstruction:
     def test_an_unknown_bank_is_refused(self) -> None:
         with pytest.raises(ValueError) as excinfo:
@@ -102,8 +148,8 @@ class TestLoadMapScreenRows:
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
             assert _source_rows(screen) == [
-                ["1", "Quartz Pot", "—", "free"],
-                ["2", "Moss Lantern", "—", "free"],
+                ["1", "Quartz Pot", "—", "unassigned"],
+                ["2", "Moss Lantern", "—", "unassigned"],
             ]
             # The snapshot names moved to the destination pane.
             assert _slot_rows(screen)[:2] == [
@@ -374,6 +420,150 @@ class TestLoadMapScreenPlannerStates:
             await pilot.pause()
             assert app.result == "not answered"
             assert "cannot use" in _status(screen)
+
+
+class TestLoadMapScreenOverwriteDisplay:
+    async def test_a_write_into_a_real_program_slot_shows_overwrite_in_red(
+        self,
+    ) -> None:
+        snapshot = Snapshot(names={1: "Tin Orchard"})
+        app = _App(LoadMapScreen([_item()], "USER", snapshot))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            state_cell = source.get_row_at(0)[3]
+            assert str(state_cell) == "overwrite"
+            style = _cell_style(state_cell)
+            assert "red" in style
+            assert "bold" in style
+            assert "will overwrite slot 001 (Tin Orchard)" in _status(screen)
+            slots = screen.query_one("#slot-table", DataTable)
+            slot_style = _cell_style(slots.get_row_at(0)[0])
+            assert "bold" in slot_style
+            assert "red" in slot_style
+            assert str(slots.get_row_at(0)[1]) == "Tin Orchard"
+
+    async def test_a_write_into_an_init_slot_shows_plain_write(self) -> None:
+        snapshot = Snapshot(names={1: "INIT PATCH"})
+        app = _App(LoadMapScreen([_item()], "USER", snapshot))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            state_cell = source.get_row_at(0)[3]
+            assert str(state_cell) == "write"
+            assert "red" not in _cell_style(state_cell)
+            assert "writes into empty slot 001" in _status(screen)
+            slots = screen.query_one("#slot-table", DataTable)
+            slot_style = _cell_style(slots.get_row_at(0)[0])
+            assert "bold" in slot_style
+            assert "red" not in slot_style
+            assert str(slots.get_row_at(0)[1]) == "INIT PATCH"
+
+    async def test_an_unassigned_row_shows_dim_unassigned(self) -> None:
+        app = _App(LoadMapScreen([_item()], "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            state_cell = source.get_row_at(0)[3]
+            assert str(state_cell) == "unassigned"
+            assert "dim" in _cell_style(state_cell)
+
+    async def test_an_identical_row_shows_dim_identical_and_bold_slot(
+        self,
+    ) -> None:
+        item = _item()
+        snapshot = Snapshot(names={1: "Tin Orchard"}, bodies={1: item.body})
+        app = _App(LoadMapScreen([item], "USER", snapshot))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            state_cell = source.get_row_at(0)[3]
+            assert str(state_cell) == "identical"
+            assert "dim" in _cell_style(state_cell)
+            assert "will overwrite" not in _status(screen)
+            slots = screen.query_one("#slot-table", DataTable)
+            slot_style = _cell_style(slots.get_row_at(0)[0])
+            assert "bold" in slot_style
+            assert "red" not in slot_style
+
+    async def test_a_wrong_kind_row_shows_refused_in_red(self) -> None:
+        app = _App(LoadMapScreen([_item()], "R-USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            state_cell = source.get_row_at(0)[3]
+            assert str(state_cell) == "refused"
+            assert "red" in _cell_style(state_cell)
+            # The full reason stays in the status line.
+            assert "rhythm" in _status(screen)
+            assert "will overwrite" not in _status(screen)
+
+    async def test_u_after_an_overwrite_restores_unassigned_and_plain_slot(
+        self,
+    ) -> None:
+        snapshot = Snapshot(names={1: "Tin Orchard"})
+        app = _App(LoadMapScreen([_item()], "USER", snapshot))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            await pilot.press("u")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            assert _source_rows(screen)[0] == [
+                "1",
+                "Quartz Pot",
+                "—",
+                "unassigned",
+            ]
+            assert "dim" in _cell_style(source.get_row_at(0)[3])
+            slots = screen.query_one("#slot-table", DataTable)
+            slot_cell = slots.get_row_at(0)[0]
+            assert str(slot_cell) == "1"
+            slot_style = _cell_style(slot_cell)
+            assert "bold" not in slot_style
+            assert "red" not in slot_style
+
+    async def test_the_highlighted_rows_note_follows_the_source_cursor(
+        self,
+    ) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        snapshot = Snapshot(names={1: "Tin Orchard", 2: "INIT PATCH"})
+        app = _App(LoadMapScreen(items, "USER", snapshot))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("A")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            assert "will overwrite slot 001 (Tin Orchard)" in _status(screen)
+            await pilot.press("down")
+            await pilot.pause()
+            assert "writes into empty slot 002" in _status(screen)
+            assert "will overwrite" not in _status(screen)
+            await pilot.press("up")
+            await pilot.pause()
+            assert "will overwrite slot 001 (Tin Orchard)" in _status(screen)
 
 
 class TestLoadMapScreenPanes:
@@ -650,7 +840,7 @@ class TestLoadMapScreenScale:
             ]
             assert str(source.get_row_at(127)[2]) == "128"
             assert str(source.get_row_at(128)[2]) == "—"
-            assert str(source.get_row_at(128)[3]) == "free"
+            assert str(source.get_row_at(128)[3]) == "unassigned"
             assert str(source.get_row_at(2999)[2]) == "—"
             status = _status(screen)
             assert "no free slot in 1-128" in status
@@ -682,8 +872,11 @@ class TestLoadFenceScreen:
             assert isinstance(screen, LoadFenceScreen)
             lines = screen._body_lines()
             assert lines[0] == "Load into USER"
-            assert 'slot 001: "Alpha Slot"' in lines
-            assert 'slot 002: "Beta Slot"' in lines
+            # The per-slot lines are styled in the body; their plain
+            # wording is what the rendered body shows.
+            body = str(screen.query_one("#fence-body", Static).render())
+            assert 'slot 001: "Alpha Slot"' in body
+            assert 'slot 002: "Beta Slot"' in body
 
     async def test_an_unnamed_slot_lists_unknown(self) -> None:
         app = _App(LoadFenceScreen(self._plan_with_unknown()))
@@ -693,6 +886,55 @@ class TestLoadFenceScreen:
             assert isinstance(screen, LoadFenceScreen)
             lines = screen._body_lines()
             assert "slot 001: unknown" in lines
+
+    async def test_the_fence_counts_lost_programs_and_styles_them_red(
+        self,
+    ) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        snapshot = Snapshot(names={1: "Tin Orchard", 2: "INIT PATCH"})
+        plan = plan_map(items, "USER", [(0, 1), (1, 2)], snapshot)
+        app = _App(LoadFenceScreen(plan))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadFenceScreen)
+            rendered = screen.query_one("#fence-body", Static).render()
+            body = str(rendered)
+            count_line = "1 of 2 slot(s) hold a program that will be lost"
+            assert count_line in body
+            count_styles = " ".join(_span_styles_covering(rendered, count_line))
+            assert "bold" in count_styles
+            assert "red" in count_styles
+            # Every pre-existing line keeps its wording.
+            assert "2 slot(s) will be overwritten" in body
+            assert 'slot 001: "Tin Orchard"' in body
+            assert 'slot 002: "INIT PATCH"' in body
+            lost_styles = " ".join(
+                _span_styles_covering(rendered, 'slot 001: "Tin Orchard"')
+            )
+            assert "red" in lost_styles
+            init_styles = " ".join(
+                _span_styles_covering(rendered, 'slot 002: "INIT PATCH"')
+            )
+            assert "red" not in init_styles
+
+    async def test_the_fence_count_line_is_dim_when_nothing_is_lost(
+        self,
+    ) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        snapshot = Snapshot(names={1: "INIT PATCH", 2: "INIT PATCH"})
+        plan = plan_map(items, "USER", [(0, 1), (1, 2)], snapshot)
+        app = _App(LoadFenceScreen(plan))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadFenceScreen)
+            rendered = screen.query_one("#fence-body", Static).render()
+            count_line = "0 of 2 slot(s) hold a program that will be lost"
+            assert count_line in str(rendered)
+            count_styles = " ".join(_span_styles_covering(rendered, count_line))
+            assert "dim" in count_styles
+            assert "red" not in count_styles
 
     def test_the_bindings_arm_and_fire_on_different_keys(self) -> None:
         keys = {binding.key for binding in LoadFenceScreen.BINDINGS}

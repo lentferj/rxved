@@ -20,7 +20,8 @@
 
 Two modals, neither of which sends anything. The first maps the source
 records onto destination slots in the user banks, one row per source
-record, with the live free/identical/refused state from the planner;
+record, with the live unassigned/overwrite/write/identical/refused
+state from the planner;
 the second names what the load will overwrite and requires arm-then-fire,
 the way :class:`rxved.screens.StoreScreen` does.
 
@@ -48,7 +49,34 @@ from textual.widgets import DataTable, Static
 from xv import banks, restore
 from xv.importplan import LoadPlan, Snapshot, SourceItem, Step, plan_map
 
-__all__ = ["LoadFenceScreen", "LoadMapScreen", "MappingChoice"]
+__all__ = ["LoadFenceScreen", "LoadMapScreen", "MappingChoice", "holds_real_program"]
+
+
+def holds_real_program(name: str) -> bool:
+    """Whether ``name`` looks like a real program worth warning about.
+
+    This is a name-based heuristic for the DISPLAY only: it decides
+    whether a write is shown as a red ``overwrite`` or quietly as a
+    ``write`` into an empty slot. It is not a safety decision. A user
+    can have saved a real patch under the name ``INIT PATCH``, so the
+    fence still lists every slot to be written regardless of what this
+    helper says.
+
+    The rule, on the destination's current name (``Step.replaces``):
+
+    * empty or whitespace-only: not a real program;
+    * stripped, case-insensitive, starting with ``INIT`` followed by
+      the end of the name or a space (``INIT PATCH``, ``INIT RHYTHM``,
+      ``INIT PERFORM`` ...): not a real program;
+    * the word ``unknown`` (no name was read): a real program --
+      conservative, because when we cannot tell, we warn;
+    * anything else: a real program.
+    """
+    stripped = name.strip()
+    if not stripped:
+        return False
+    upper = stripped.upper()
+    return not (upper == "INIT" or upper.startswith("INIT "))
 
 
 @dataclass(frozen=True)
@@ -77,10 +105,16 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
     ``#`` and ``current program`` (the snapshot's name for that slot,
     or ``unknown`` when the snapshot has none). The state column comes
     from :meth:`plan`, recomputed whenever the assignment changes, so
-    the screen and the planner can never disagree. A planner refusal
-    shows ``refused`` in the state cell and its reason in the status
-    line under the panes. A mapped destination slot is marked by
-    bolding its ``#`` cell -- no extra column is spent on it.
+    the screen and the planner can never disagree. The state cell is
+    one of ``unassigned`` (dim), ``overwrite`` (bold red, when the
+    target slot holds a real program per :func:`holds_real_program`),
+    ``write`` (into an empty slot), ``identical`` (dim) or ``refused``
+    (red). A planner refusal shows ``refused`` in the state cell and
+    its reason in the status line under the panes; the status line
+    also names an overwrite of the highlighted row. A mapped
+    destination slot is marked by bolding its ``#`` cell -- bold red
+    when its write will overwrite a real program -- no extra column
+    is spent on it.
 
     ``tab`` / ``shift+tab`` switch focus between the panes; the arrow
     keys move only the focused pane's cursor. Whenever the source
@@ -171,13 +205,19 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         #: forcing it to stay (see `_render_status`).
         self._message: str = ""
         self._forced: bool = False
-        #: What each source row's target/state cells last showed, so a
-        #: change refreshes only the cells that actually changed (the
-        #: source can number several thousand rows; capacity is small).
-        self._source_cache: list[tuple[str, str] | None] = [None] * len(self._items)
-        #: Whether each destination slot's ``#`` cell last showed as
-        #: mapped (bold), by slot, 1-based position ``slot - 1``.
-        self._slot_mapped_cache: list[bool | None] = [None] * self._capacity()
+        #: What each source row's target/state cells last showed, as
+        #: (target, state word, state style), so a change refreshes
+        #: only the cells that actually changed (the source can number
+        #: several thousand rows; capacity is small). The state cell is
+        #: a ``Text``, so it is compared by plain text and style, never
+        #: by object identity.
+        self._source_cache: list[tuple[str, str, str] | None] = [None] * len(
+            self._items
+        )
+        #: The style each destination slot's ``#`` cell last showed
+        #: (``""``, ``"bold"`` or ``"bold red"``), by slot, 1-based
+        #: position ``slot - 1``.
+        self._slot_mapped_cache: list[str | None] = [None] * self._capacity()
 
     # --- the planner-facing API ------------------------------------------
 
@@ -227,22 +267,46 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
             slots.add_column(label, key=key)
         plan = self.plan()
         self._fill_source(plan)
-        self._fill_slots()
+        self._fill_slots(plan)
         self._render_status(plan)
         source.focus()
 
     # --- rows -------------------------------------------------------------
 
-    def _source_cells(self, index: int, by_index: dict[int, Step]) -> tuple[str, str]:
-        """One source row's (target, state) cells for the data model."""
+    @staticmethod
+    def _state_key(cell: Text) -> tuple[str, str]:
+        """A state cell's comparison key: (plain word, style)."""
+        styles = [str(cell.style or "")]
+        styles.extend(str(span.style) for span in cell.spans)
+        return str(cell), " ".join(part for part in styles if part)
+
+    def _source_cells(self, index: int, by_index: dict[int, Step]) -> tuple[str, Text]:
+        """One source row's (target, state) cells for the data model.
+
+        The state cell's plain text is exactly one of ``unassigned``,
+        ``overwrite``, ``write``, ``identical`` or ``refused``; a
+        planner ``write`` into a slot holding a real program (see
+        :func:`holds_real_program`) reads ``overwrite`` in bold red,
+        so a write about to destroy a real program cannot be mistaken
+        for a harmless write into an empty slot.
+        """
         assigned = index in self._assignment
         target = str(self._assignment[index]) if assigned else "—"
         if not assigned:
-            return target, "free"
+            return target, Text("unassigned", style="dim")
         step = by_index.get(index)
-        # "write" | "identical" | "refused": the short state word in
-        # the cell; its reason (when refused) is under the panes.
-        return target, ("free" if step is None else step.state)
+        if step is None:
+            return target, Text("unassigned", style="dim")
+        if step.state == "write":
+            if holds_real_program(step.replaces):
+                return target, Text("overwrite", style="bold red")
+            return target, Text("write")
+        if step.state == "identical":
+            return target, Text("identical", style="dim")
+        if step.state == "refused":
+            # The reason (when refused) is under the panes.
+            return target, Text("refused", style="red")
+        return target, Text(step.state)
 
     def _fill_source(self, plan: LoadPlan) -> None:
         """Populate the source pane once; row keys are the source index."""
@@ -250,7 +314,8 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         by_index = {step.index: step for step in plan.steps}
         for index, item in enumerate(self._items):
             target, state = self._source_cells(index, by_index)
-            self._source_cache[index] = (target, state)
+            word, style = self._state_key(state)
+            self._source_cache[index] = (target, word, style)
             table.add_row(
                 str(index + 1),
                 markup_escape(item.name),
@@ -259,21 +324,39 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
                 key=str(index),
             )
 
-    def _slot_number_cell(self, slot: int, mapped: bool) -> str | Text:
-        """A destination row's ``#`` cell: bold when a source row maps there."""
-        cell: str | Text = Text(str(slot), style="bold") if mapped else str(slot)
+    def _slot_styles(self, plan: LoadPlan) -> list[str]:
+        """Each destination slot's ``#`` style: ``""``, bold, bold red.
+
+        Bold red marks a slot whose write will overwrite a real
+        program; bold alone marks a mapped slot whose write lands in
+        an empty slot, is identical, or is refused.
+        """
+        styles = [""] * self._capacity()
+        for step in plan.steps:
+            if not 1 <= step.slot <= self._capacity():
+                continue
+            overwrite = step.state == "write" and holds_real_program(step.replaces)
+            if overwrite:
+                styles[step.slot - 1] = "bold red"
+            elif styles[step.slot - 1] != "bold red":
+                styles[step.slot - 1] = "bold"
+        return styles
+
+    def _slot_number_cell(self, slot: int, style: str) -> str | Text:
+        """A destination row's ``#`` cell, styled per :meth:`_slot_styles`."""
+        cell: str | Text = Text(str(slot), style=style) if style else str(slot)
         return cell
 
-    def _fill_slots(self) -> None:
+    def _fill_slots(self, plan: LoadPlan) -> None:
         """Populate the destination pane once; row keys are the slot number."""
         table = self.query_one("#slot-table", DataTable)
-        mapped_slots = set(self._assignment.values())
+        styles = self._slot_styles(plan)
         for slot in range(1, self._capacity() + 1):
-            mapped = slot in mapped_slots
-            self._slot_mapped_cache[slot - 1] = mapped
+            style = styles[slot - 1]
+            self._slot_mapped_cache[slot - 1] = style
             now = self._snapshot.names.get(slot, "unknown")
             table.add_row(
-                self._slot_number_cell(slot, mapped),
+                self._slot_number_cell(slot, style),
                 markup_escape(now),
                 key=str(slot),
             )
@@ -284,7 +367,7 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         Neither table is cleared or rebuilt: with several thousand
         source rows, a change touches the rows whose target/state
         actually moved (at most the small destination capacity of
-        them), plus the bolding of the affected destination ``#``
+        them), plus the styling of the affected destination ``#``
         cells. Row and column keys are stable, so ``update_cell``
         addresses them directly.
         """
@@ -294,22 +377,21 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         by_index = {step.index: step for step in plan.steps}
         for index in range(len(self._items)):
             target, state = self._source_cells(index, by_index)
+            word, style = self._state_key(state)
             cached = self._source_cache[index]
             if cached is not None:
                 if cached[0] != target:
                     source.update_cell(str(index), "target", target)
-                if cached[1] != state:
+                if (cached[1], cached[2]) != (word, style):
                     source.update_cell(str(index), "state", state)
-            self._source_cache[index] = (target, state)
+            self._source_cache[index] = (target, word, style)
         slots = self.query_one("#slot-table", DataTable)
-        mapped_slots = set(self._assignment.values())
+        styles = self._slot_styles(plan)
         for slot in range(1, self._capacity() + 1):
-            mapped = slot in mapped_slots
-            if self._slot_mapped_cache[slot - 1] != mapped:
-                slots.update_cell(
-                    str(slot), "num", self._slot_number_cell(slot, mapped)
-                )
-                self._slot_mapped_cache[slot - 1] = mapped
+            style = styles[slot - 1]
+            if self._slot_mapped_cache[slot - 1] != style:
+                slots.update_cell(str(slot), "num", self._slot_number_cell(slot, style))
+                self._slot_mapped_cache[slot - 1] = style
         self._render_status(plan)
 
     # --- keys -------------------------------------------------------------
@@ -339,6 +421,13 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
             index = self._cursor_index()
             if index is not None:
                 self._follow_source(index)
+                # The status line follows the highlighted row (its
+                # overwrite / empty-slot note replaces the last
+                # transient message); a forced refusal keeps its
+                # own wording. Moving a cursor still assigns nothing.
+                if not self._forced:
+                    self._message = ""
+                self._render_status()
 
     def _cursor_index(self) -> int | None:
         table = self.query_one("#source-table", DataTable)
@@ -568,13 +657,46 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
 
     # --- messages -----------------------------------------------------------
 
+    def _highlighted_note(self, plan: LoadPlan) -> str:
+        """The status note for the highlighted row's write, if any.
+
+        ``will overwrite slot NNN (<current name>)`` when the target
+        holds a real program, ``writes into empty slot NNN`` for a
+        harmless write. Empty for an unassigned, identical or refused
+        row, and while a slot number is being typed (the note would
+        describe the old target).
+        """
+        if self._entry:
+            return ""
+        index = self._cursor_index()
+        if index is None:
+            return ""
+        slot = self._assignment.get(index)
+        if slot is None:
+            return ""
+        step = next(
+            (
+                planned
+                for planned in plan.steps
+                if planned.index == index and planned.slot == slot
+            ),
+            None,
+        )
+        if step is None or step.state != "write":
+            return ""
+        if holds_real_program(step.replaces):
+            return f"will overwrite slot {step.slot:03d} ({step.replaces})"
+        return f"writes into empty slot {step.slot:03d}"
+
     def _render_status(self, plan: LoadPlan | None = None) -> None:
         """The status line under the panes.
 
         A planner refusal always shows its reason here, unless the last
         thing said was a refusal forcing its own wording (the accept
         refusal names a duplicated slot the planner's reason only implies).
-        ``plan`` reuses the one recomputation a change already made.
+        Otherwise the last message shows, with the highlighted row's
+        overwrite / empty-slot note appended. ``plan`` reuses the one
+        recomputation a change already made.
         """
         if plan is None:
             plan = self.plan()
@@ -583,6 +705,10 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
             text = "; ".join(f"row {step.index + 1}: {step.reason}" for step in refused)
         else:
             text = self._message
+            if not self._forced:
+                note = self._highlighted_note(plan)
+                if note and note not in text:
+                    text = f"{text}; {note}" if text else note
         self.query_one("#map-status", Static).update(markup_escape(text))
 
     def _say(
@@ -644,11 +770,21 @@ class LoadFenceScreen(ModalScreen[bool]):
         lines = [f"Load into {plan.bank_id}"]
         writing = plan.writing
         lines.append(f"{len(writing)} slot(s) will be overwritten")
+        lost = sum(1 for step in writing if holds_real_program(step.replaces))
+        count_line = (
+            f"{lost} of {len(writing)} slot(s) hold a program that will be lost"
+        )
+        lines.append(
+            f"[bold red]{count_line}[/bold red]" if lost else f"[dim]{count_line}[/dim]"
+        )
         for step in writing:
             if step.replaces:
-                lines.append(f'slot {step.slot:03d}: "{markup_escape(step.replaces)}"')
+                line = f'slot {step.slot:03d}: "{markup_escape(step.replaces)}"'
             else:
-                lines.append(f"slot {step.slot:03d}: unknown")
+                line = f"slot {step.slot:03d}: unknown"
+            if holds_real_program(step.replaces):
+                line = f"[red]{line}[/red]"
+            lines.append(line)
         if self._armed:
             slots = ", ".join(f"{step.slot:03d}" for step in writing)
             lines.append(

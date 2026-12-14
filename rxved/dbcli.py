@@ -1073,13 +1073,18 @@ def _backup_path(args: argparse.Namespace) -> str:
     return os.path.join(folder, f"rxved-user-banks-{stamp}.db")
 
 
-def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]:
-    """Read all three user banks into ``path`` before anything is written.
+def _backup_user_banks(
+    device: Any, path: str, banks: Sequence[str] = cap.CAPTURABLE_BANKS
+) -> tuple[int, cap.CaptureOutcome]:
+    """Read the named user banks into ``path`` before anything is written.
 
     Unconditional and first, as the fence requires: a store that cannot be
-    undone is not one this program performs. An incomplete sweep is a
-    refusal -- not a warning -- because a backup with holes in it would
-    leave the very slots a restore is about to overwrite unprotected.
+    undone is not one this program performs. By default all three user
+    banks are read, which is what ``db-restore`` uses; ``db-load`` and
+    ``db-undo-load`` name only the one bank they will write. An
+    incomplete sweep of the banks named is a refusal -- not a warning --
+    because a backup with holes in it would leave the very slots a write
+    is about to overwrite unprotected.
     """
 
     def progress(
@@ -1094,7 +1099,9 @@ def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]
 
     existed = os.path.exists(path)
     try:
-        result = userbackup.backup_user_banks(device, path, progress=progress)
+        result = userbackup.backup_user_banks(
+            device, path, banks=banks, progress=progress
+        )
     except userbackup.BackupRefused as exc:
         # The blank line ends the progress line the sweep was printing;
         # a path refused before any request has no line to end.
@@ -1615,10 +1622,11 @@ def _cmd_load(args: argparse.Namespace, device: Any) -> int:
     The fence, in order: ``--yes`` (checked here too, not only in
     preflight), the backup path (the one preflight checked, or one
     computed and checked here when preflight did not run), pace, a full
-    three-bank backup, the plan against the snapshot that backup
-    provides, the plan printed in full, then the writes -- each verified
-    block by block by read-back inside :func:`xv.userwrite.write` --
-    and finally every started slot recorded beside the backup: verified
+    backup of the destination bank only, the plan against the snapshot
+    that backup provides, the plan printed in full, then the writes --
+    each verified block by block by read-back inside
+    :func:`xv.userwrite.write` -- and finally every started slot
+    recorded beside the backup: verified
     ones and failed ones alike, because a slot whose write was started
     may be half-written even when its read-back failed, and
     ``db-undo-load`` must be able to restore it. Every failure is warned
@@ -1643,7 +1651,7 @@ def _cmd_load(args: argparse.Namespace, device: Any) -> int:
         args.load_items = items
     path = _resolve_load_backup_path(args)
     _apply_load_pace(device, args)
-    count, backup_outcome = _backup_user_banks(device, path)
+    count, backup_outcome = _backup_user_banks(device, path, banks=[args.bank])
     print(f"backed up {count} user-bank record(s) to {path}")
     snapshot = _destination_snapshot(backup_outcome, args.bank)
     plan = _build_load_plan(args, items, snapshot)
@@ -1925,9 +1933,10 @@ def _cmd_undo_load(args: argparse.Namespace, device: Any) -> int:
     overwrites the slots a load changed, so whatever now holds them is
     backed up first, unconditionally, to the undo's own save file. The
     fence, in order: ``--yes`` (checked here too, not only in
-    preflight), pace, that backup, the plan against the snapshot the
-    backup provides, the plan printed in full, then the writes verified
-    block by block by read-back inside :func:`xv.userwrite.write`.
+    preflight), the bank named in the changed-slot record, pace, a
+    backup of that bank only, the plan against the snapshot the backup
+    provides, the plan printed in full, then the writes verified block
+    by block by read-back inside :func:`xv.userwrite.write`.
 
     Anything the undo refuses -- a missing or malformed changed-slot
     record, a slot the backup does not hold, a plan with a refused step
@@ -1947,6 +1956,9 @@ def _cmd_undo_load(args: argparse.Namespace, device: Any) -> int:
         print("error: undo needs a device (or --demo)", file=sys.stderr)
         return 1
     backup = str(args.backup)
+    # Read the changed-slot record first, so the save backup below can
+    # cover only the bank being written back, like a load's backup.
+    bank_id, slots = _read_changed_slots(backup)
     _apply_load_pace(device, args)
     cached_save = getattr(args, "undo_save_path", None)
     save_path = (
@@ -1956,9 +1968,8 @@ def _cmd_undo_load(args: argparse.Namespace, device: Any) -> int:
     )
     _check_undo_save_path(args, save_path, backup)
     args.undo_save_path = save_path
-    count, backup_outcome = _backup_user_banks(device, save_path)
+    count, backup_outcome = _backup_user_banks(device, save_path, banks=[bank_id])
     print(f"backed up {count} user-bank record(s) to {save_path}")
-    bank_id, slots = _read_changed_slots(backup)
     rows = _undo_backup_rows(backup, bank_id, slots)
     items: list[importplan.SourceItem] = []
     for slot in slots:
@@ -2250,7 +2261,7 @@ def register(sub: Any) -> None:
         "--backup",
         default=None,
         metavar="PATH",
-        help="where the full user-bank backup is written "
+        help="where the destination bank's backup is written "
         "(default: beside the library, stamped)",
     )
     sp.set_defaults(handler=_cmd_load, needs_device=True)
@@ -2275,7 +2286,7 @@ def register(sub: Any) -> None:
         "--save",
         default=None,
         metavar="PATH",
-        help="where the undo's own full user-bank backup is written "
+        help="where the undo's own backup of the changed bank is written "
         "before anything is sent (default: beside the library, stamped)",
     )
     sp.set_defaults(handler=_cmd_undo_load, needs_device=True)

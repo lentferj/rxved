@@ -41,6 +41,7 @@ from rxved.demo import DemoBridge
 from xv import layouts
 from xv import messages as m
 from xv import syxdb as libdb
+from xv import userbackup
 
 _NAMES = ("Quartz Pot", "Moss Lantern")
 
@@ -103,6 +104,14 @@ def backup_count(path: Path) -> int:
     store = libdb.store(str(path))
     try:
         return store.count()
+    finally:
+        store.close()
+
+
+def backup_rows(path: Path) -> list:
+    store = libdb.store(str(path))
+    try:
+        return store.list_records()
     finally:
         store.close()
 
@@ -383,8 +392,11 @@ class TestDemoLoad:
         assert 'slot 002 <- "Moss Lantern" (replaces ' in out
         assert "2 slot(s) will be overwritten" in out
         assert "loaded 2 of 2, skipped 0" in out
+        assert f"backed up 128 user-bank record(s) to {backup}" in out
         assert backup.exists()
-        assert backup_count(backup) == 196
+        # A load backs up only the bank it writes: USER alone, not all three.
+        assert backup_count(backup) == 128
+        assert {row.source_label for row in backup_rows(backup)} == {"USER"}
         changed = changed_slots(backup)
         assert changed["bank"] == "USER"
         assert changed["slots"] == [1, 2]
@@ -407,6 +419,52 @@ class TestDemoLoad:
         assert "loaded 2 of 2, skipped 0" in out
         changed = changed_slots(backup)
         assert changed["slots"] == [5, 6]
+
+    def test_r_user_load_backs_up_only_r_user(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        source = tmp_path / "in.syx"
+        source.write_bytes(
+            b"".join(
+                fx.frames_for_record(
+                    "rhythm",
+                    m.user_rhythm_address(1),
+                    name="Copper Meadow",
+                    seed=3,
+                )
+            )
+        )
+        backup = tmp_path / "backup.db"
+        code = cli.main(
+            [
+                "--demo",
+                "db-load",
+                "--file",
+                str(source),
+                "--db",
+                str(tmp_path / "lib.db"),
+                "--bank",
+                "R-USER",
+                "--whole",
+                "--backup",
+                str(backup),
+                "--yes",
+            ]
+        )
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "loaded 1 of 1, skipped 0" in out
+        assert f"backed up 4 user-bank record(s) to {backup}" in out
+        assert backup.exists()
+        assert backup_count(backup) == 4
+        rows = backup_rows(backup)
+        assert {row.source_label for row in rows} == {"R-USER"}
+        assert {row.kind for row in rows} == {"rhythm"}
+        changed = changed_slots(backup)
+        assert changed["bank"] == "R-USER"
+        assert changed["slots"] == [1]
 
 
 class TestFakeDeviceLoad:
@@ -841,22 +899,60 @@ class TestUndo:
             assert held == before[slot]
         assert not Path(f"{save}.changed.json").exists()
 
-    def test_undo_takes_its_own_backup_of_all_three_banks(
+    def test_undo_takes_its_own_backup_of_only_the_changed_bank(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         bridge, backup, library, _before = loaded_demo_bridge(tmp_path)
         capsys.readouterr()
         save = tmp_path / "save.db"
         assert run_undo(bridge, backup, library, save, "--yes") == 0
-        capsys.readouterr()
+        out = capsys.readouterr().out
+        assert f"backed up 128 user-bank record(s) to {save}" in out
         assert save.exists()
-        store = libdb.store(str(save))
-        try:
-            rows = store.list_records()
-        finally:
-            store.close()
-        assert len(rows) == 196
-        assert {row.source_label for row in rows} == {"USER", "R-USER", "P-USER"}
+        rows = backup_rows(save)
+        assert len(rows) == 128
+        assert {row.source_label for row in rows} == {"USER"}
+
+    def test_undo_accepts_an_old_three_bank_backup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # A backup taken before load backups narrowed to one bank holds
+        # all three; the undo reads its rows by bank label, so it must
+        # still restore from such a file. Build it with the default
+        # three-bank sweep, then change the bridge the way a load would.
+        bridge = DemoBridge()
+        backup = tmp_path / "old-backup.db"
+        result = userbackup.backup_user_banks(bridge, str(backup))
+        assert result.count == 196
+        assert {row.source_label for row in backup_rows(backup)} == {
+            "USER",
+            "R-USER",
+            "P-USER",
+        }
+        before = {
+            slot: bridge.read_record("patch", m.user_patch_address(slot))
+            for slot in (1, 2)
+        }
+        for slot in (1, 2):
+            assert (
+                bridge.write_record_blocks(
+                    "patch", m.user_patch_address(slot), patch_body(slot)
+                )
+                == []
+            )
+        assert userbackup.record_changed_slots(str(backup), "USER", [1, 2]) == ""
+        capsys.readouterr()
+        save = tmp_path / "save.db"
+        code = run_undo(bridge, backup, tmp_path / "lib.db", save, "--yes")
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "restored 2 of 2 slot(s)" in out
+        for slot in (1, 2):
+            held = bridge.read_record("patch", m.user_patch_address(slot))
+            assert held == before[slot]
+        # The undo's own save backup is the narrowed one-bank sweep.
+        assert backup_count(save) == 128
+        assert {row.source_label for row in backup_rows(save)} == {"USER"}
 
     def test_without_yes_nothing_is_sent_and_no_save_is_created(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

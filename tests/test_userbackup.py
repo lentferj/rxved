@@ -13,7 +13,7 @@
 # FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
 # details.
 
-"""The shared pre-write backup of the three user banks.
+"""The shared pre-write backup of the named user banks (all three by default).
 
 Every test here is synthetic and every record name is invented. The fake
 devices answer ``read_record`` from a dict keyed by kind and record base,
@@ -61,6 +61,14 @@ def _bodies() -> dict[tuple[str, _Address], bytes]:
     return bodies
 
 
+def _backup_rows(path: Path) -> list:
+    store = libdb.store(str(path))
+    try:
+        return store.list_records()
+    finally:
+        store.close()
+
+
 class _DictDevice:
     """Answers reads from a dict and records every call it receives.
 
@@ -81,12 +89,14 @@ class _DictDevice:
         self._cancel = cancel
         self._cancel_on_read = cancel_on_read
         self.calls: list[str] = []
+        self.read_bases: list[tuple[str, _Address]] = []
         self.write_calls: list[str] = []
         self.lock_ids: list[int] = []
         self._reads = 0
 
     def read_record(self, kind, base, *, timeout, lock):
         self.calls.append("read_record")
+        self.read_bases.append((kind, tuple(base)))
         self.lock_ids.append(id(lock))
         ordinal = self._reads
         self._reads += 1
@@ -186,6 +196,60 @@ class TestBackupUserBanks:
         finally:
             store.close()
         assert by_kind == {"patch": 128, "rhythm": 4, "performance": 64}
+
+    def test_a_single_rhythm_bank_reads_only_that_bank(self, tmp_path: Path) -> None:
+        path = tmp_path / "backup.db"
+        device = _DictDevice(_bodies())
+        result = userbackup.backup_user_banks(device, str(path), banks=["R-USER"])
+        selection = cap.selection(["R-USER"])
+        assert result.count == len(selection)
+        assert result.outcome.planned == len(selection)
+        assert len(result.outcome.records) == len(selection)
+        # The device was asked only for rhythm bases, in slot order.
+        assert device.read_bases == [
+            ("rhythm", tuple(m.user_rhythm_address(slot.number))) for slot in selection
+        ]
+        rows = _backup_rows(path)
+        assert len(rows) == len(selection)
+        assert {row.source_label for row in rows} == {"R-USER"}
+        assert {row.kind for row in rows} == {"rhythm"}
+        assert sorted(row.source_slot for row in rows) == [1, 2, 3, 4]
+        assert device.write_calls == []
+
+    def test_a_single_performance_bank_reads_only_that_bank(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "backup.db"
+        device = _DictDevice(_bodies())
+        result = userbackup.backup_user_banks(device, str(path), banks=["P-USER"])
+        selection = cap.selection(["P-USER"])
+        assert result.count == len(selection)
+        assert result.outcome.planned == len(selection)
+        assert device.read_bases == [
+            ("performance", tuple(m.user_performance_address(slot.number)))
+            for slot in selection
+        ]
+        rows = _backup_rows(path)
+        assert len(rows) == len(selection)
+        assert {row.source_label for row in rows} == {"P-USER"}
+        assert {row.kind for row in rows} == {"performance"}
+        assert device.write_calls == []
+
+    @pytest.mark.parametrize("bank_id", ["A", "PST-A"])
+    def test_a_non_capturable_bank_is_a_value_error_not_a_refusal(
+        self, tmp_path: Path, bank_id: str
+    ) -> None:
+        path = tmp_path / "backup.db"
+        device = _DictDevice(_bodies())
+        with pytest.raises(ValueError) as excinfo:
+            userbackup.backup_user_banks(device, str(path), banks=[bank_id])
+        # A caller mistake, propagated from cap.selection as-is, never
+        # turned into a BackupRefused.
+        assert type(excinfo.value) is ValueError
+        assert bank_id in str(excinfo.value)
+        assert device.calls == []
+        assert device.write_calls == []
+        assert not path.exists()
 
     def test_an_existing_path_is_refused_without_touching_the_device(
         self, tmp_path: Path
@@ -301,6 +365,15 @@ class TestDbcliAdapter:
         assert "nothing was written to the instrument" in message
         assert not path.exists()
         assert device.write_calls == []
+
+    def test_the_adapter_forwards_the_named_banks(self, tmp_path: Path) -> None:
+        path = tmp_path / "backup.db"
+        device = _DictDevice(_bodies())
+        count, outcome = dbcli._backup_user_banks(device, str(path), banks=["R-USER"])
+        assert count == len(cap.selection(["R-USER"]))
+        assert outcome.planned == len(cap.selection(["R-USER"]))
+        rows = _backup_rows(path)
+        assert {row.source_label for row in rows} == {"R-USER"}
 
     def test_the_changed_slot_wrapper_prints_the_returned_message(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

@@ -20,17 +20,23 @@
 # FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
 # details.
 
-"""The unconditional pre-write backup of the three user banks.
+"""The unconditional pre-write backup of the named user banks.
 
 Before rxved writes stored user memory, the destination must be readable
-back afterwards: CLAUDE.md's fence requires the three user banks to be
-read in full and written to a file before a byte goes to the instrument,
-unconditionally and first. If that read fails or is incomplete, nothing
-is written -- a store that cannot be undone is not one this program
-performs -- so an incomplete backup is a refusal
-(:class:`BackupRefused`), never a warning a caller may wave through. A
-backup with holes in it would leave the very slots a writer is about to
-overwrite unprotected.
+back afterwards: CLAUDE.md's fence requires the banks a write will touch
+to be read in full and written to a file before a byte goes to the
+instrument, unconditionally and first. If that read fails or is
+incomplete, nothing is written -- a store that cannot be undone is not
+one this program performs -- so an incomplete sweep of those banks is a
+refusal (:class:`BackupRefused`), never a warning a caller may wave
+through. A backup with holes in it would leave the very slots a writer
+is about to overwrite unprotected.
+
+By default the sweep covers all three user banks, which is what the
+CLI's ``db-restore`` uses. A caller that writes only one bank (a
+``db-load``, or an undo of one) names only that bank, so only that bank
+is read: the destination of such a write is that one bank, and reading
+the others would only add minutes to the sweep.
 
 This module is the one shared implementation of that step, for the CLI's
 ``db-restore``, a future batch writer and the TUI alike. It only reads:
@@ -79,10 +85,10 @@ class BackupRefused(ValueError):
 
 @dataclass(frozen=True)
 class BackupResult:
-    """A complete pre-write backup: where it is, and what the sweep found."""
+    """A complete pre-write backup of the banks named, with what the sweep found."""
 
     path: str
-    count: int  # records written to the backup file
+    count: int  # records written to the backup file for the banks named
     outcome: cap.CaptureOutcome
 
 
@@ -137,15 +143,22 @@ def backup_user_banks(
     device: _RecordDevice,
     path: str,
     *,
+    banks: Sequence[str] = cap.CAPTURABLE_BANKS,
     progress: Callable[[banks.Slot, int, int, int, int], None] | None = None,
     cancel: threading.Event | None = None,
     lock: _LockLike | None = None,
 ) -> BackupResult:
-    """Read all three user banks into ``path`` before anything is written.
+    """Read the named user banks into ``path`` before anything is written.
 
-    Unconditional and first, as the fence requires. ``path`` must not
-    already exist -- a backup never overwrites another file -- and the
-    sweep must be complete: a cancelled sweep, any failed or unattempted
+    Unconditional and first, as the fence requires. ``banks`` names the
+    banks the sweep covers: by default all three user banks
+    (:data:`xv.capture.CAPTURABLE_BANKS`), which is what ``db-restore``
+    uses; a load or an undo passes only the one bank it will write. A
+    bank that cannot be captured makes :func:`xv.capture.selection`
+    raise ``ValueError``, which propagates as-is -- it is a caller
+    mistake, not a refusal. ``path`` must not already exist -- a backup
+    never overwrites another file -- and the sweep of the banks named
+    must be complete: a cancelled sweep, any failed or unattempted
     slot, or no records at all is a :class:`BackupRefused`, as is a
     failure to write the backup file itself. In every refusal case
     nothing has been written to the instrument, and a half-written
@@ -162,7 +175,7 @@ def backup_user_banks(
     """
     if os.path.exists(path):
         raise BackupRefused(f"{path} already exists; choose a fresh --backup path")
-    selection = cap.selection(cap.CAPTURABLE_BANKS)
+    selection = cap.selection(banks)
     outcome = cap.capture(
         device, selection, progress=progress, cancel=cancel, lock=lock
     )

@@ -31,6 +31,7 @@ import pytest
 import rxved_fixtures as fx
 
 from rxved import cli
+from rxved import favorites as favmod
 from rxved.demo import DemoBridge
 from xv import messages as m
 from xv import syxdb as libdb
@@ -118,11 +119,28 @@ class TestConverting:
         capsys: pytest.CaptureFixture[str],
         existing: bool,
     ) -> None:
-        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        # Same isolation as test_cli_load's _isolate_home: every platform
+        # branch of vinsynlib's data_dir() (XDG, HOME, LOCALAPPDATA/
+        # APPDATA/USERPROFILE) must land under tmp_path first, then the
+        # resolved default is frozen by patching the functions the CLI
+        # calls, so the Windows branch cannot resolve to the real
+        # %LOCALAPPDATA%\rxved and trip (or be clobbered by) the
+        # assertions below. The parent does not exist until an
+        # ``existing`` run creates it.
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
         source = three_patch_file(tmp_path / "jv.syx")
         default = Path(libdb.default_path())
+        monkeypatch.setattr("xv.syxdb.default_path", lambda: str(default))
+        favorites_default = Path(favmod.default_path())
+        monkeypatch.setattr(
+            "rxved.favorites.default_path", lambda: str(favorites_default)
+        )
         if existing:
             default.parent.mkdir(parents=True, exist_ok=True)
             default.write_bytes(b"not a library")

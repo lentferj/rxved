@@ -37,6 +37,7 @@ import pytest
 
 import rxved_fixtures as fx
 from rxved import cli, dbcli
+from rxved import favorites as favmod
 from rxved.demo import DemoBridge
 from xv import layouts
 from xv import messages as m
@@ -1309,10 +1310,33 @@ class TestDemoTargetIsolation:
     """
 
     def _isolate_home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        # Every platform branch of vinsynlib's data_dir() must land under
+        # tmp_path: XDG on Linux, HOME (~/Library/Application Support) on
+        # macOS, and LOCALAPPDATA/APPDATA (USERPROFILE for ~) on Windows.
+        # Setting only HOME/XDG left the Windows branch resolving to the
+        # real %LOCALAPPDATA%\rxved, where a leftover sysex-library.db
+        # made the "does not exist" assertions below fail.
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-        return Path(libdb.default_path())
+        monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+        # With every branch redirected, the env-resolved paths are
+        # already inside tmp_path and their parents do not exist yet.
+        # Freeze them by patching the exact functions the CLI calls --
+        # dbcli._target_path via xv.syxdb.default_path and
+        # dbcli._slot_notes via rxved.favorites.default_path -- so a
+        # platform branch that ignores some env vars (macOS ignores XDG)
+        # cannot escape, and the returned path is the one the CLI uses.
+        default = Path(libdb.default_path())
+        monkeypatch.setattr("xv.syxdb.default_path", lambda: str(default))
+        favorites_default = Path(favmod.default_path())
+        monkeypatch.setattr(
+            "rxved.favorites.default_path", lambda: str(favorites_default)
+        )
+        return default
 
     @pytest.mark.parametrize("existing", [False, True])
     def test_demo_load_without_db_does_not_touch_default_library(

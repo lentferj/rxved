@@ -457,21 +457,33 @@ validation open.
 
 `rxvcli db-load` writes stored patch or rhythm records into the `USER`
 or `R-USER` bank slots, taken from the library or from a file, mapped by
-`--whole` or `--map SRC:DST`. It takes a full backup of all three user
-banks first, refuses what it must refuse (a bank other than `USER` or
-`R-USER`; a patch aimed at `R-USER` or a rhythm set at `USER`; two
-records aimed at one slot; a slot outside the bank; a record of the
-wrong width), skips records identical to what a slot already holds,
-verifies every block by read-back, and `rxvcli db-undo-load BACKUP
---yes` writes back only the slots the run changed. The library screen's
-`i` and its file binding open the same mapping-and-fence flow in the
-TUI. Performances are not written by it at all.
+`--whole` or `--map SRC:DST`. It takes a full backup of only the bank
+being written first -- the 128 `USER` slots for a `USER` load, the 4
+`R-USER` slots for an `R-USER` load (`db-restore` still backs up all
+three user banks) -- refuses what it must refuse (a bank other than
+`USER` or `R-USER`; a patch aimed at `R-USER` or a rhythm set at
+`USER`; two records aimed at one slot; a slot outside the bank; a
+record of the wrong width), skips records identical to what a slot
+already holds, verifies every block by read-back, and
+`rxvcli db-undo-load BACKUP --yes` writes back only the slots the run
+changed, backing up only the bank its record names (older three-bank
+backups still read). The library screen's `i`/`o` reads names only for
+the destination bank -- one request per slot, the same read the
+startup name read uses -- and `i` and its file binding open the same
+mapping-and-fence flow in the TUI. Performances are not written by it
+at all.
 
 Open, in order:
 
 - **run against the hardware.** The feature has not been run against
-  the hardware; a full 196-slot capture after a load-and-undo cycle is
-  still to be compared with the verified backup.
+  the hardware; a capture of the bank written after a load-and-undo
+  cycle is still to be compared with the verified backup.
+- **the hardware timing of the names read and the narrower backup is
+  not yet measured on the unit.** The saving against the old
+  whole-bank read (9 requests per patch slot, 1,152 for `USER`) and
+  the old three-bank backup is an estimate only -- request count times
+  the 0.1 s gap, roughly two minutes plus roughly six minutes -- not
+  measured.
 - **the "identical" check compares bytes only**, so a record that
   differs only in a name field is a write, not a skip.
 - **performances, deliberately out of scope.** An XV performance names

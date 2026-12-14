@@ -83,24 +83,78 @@ def _insert(store: libdb.SyxLibrary, kind: str, name: str, seed: int) -> None:
     store.insert_record(fx.record_for(kind, name=name, seed=seed), kind=kind)
 
 
-class _FailingReadBridge(DemoBridge):
-    """A demo unit that never answers a record read.
+class _StoredNameBridge(DemoBridge):
+    """A demo unit whose name reads answer for what is actually stored.
 
-    ``xv.capture`` turns an ``OSError`` into a per-slot failure rather
-    than raising, so this fails every slot of the destination-bank read
-    and the load must refuse the incomplete snapshot whole.
+    ``DemoBridge.user_patch_name`` invents a name from the slot number
+    and ignores records written into the fake, so a slot seeded with
+    :func:`_seed_user_slot` would read back under its invented demo
+    name rather than the name in the stored record. A real unit's name
+    read answers for the stored patch, so this subclass looks the
+    stored record up first and falls back to the demo name.
     """
 
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
+        stored = self._records.get(
+            ("patch", tuple(messages.user_patch_address(number)))
+        )
+        if stored is not None:
+            return libdb.CODEC.name(stored, "patch")
+        return super().user_patch_name(number, timeout=timeout, lock=lock)
+
+    def user_rhythm_name(self, number, *, timeout=None, lock=None) -> str:
+        stored = self._records.get(
+            ("rhythm", tuple(messages.user_rhythm_address(number)))
+        )
+        if stored is not None:
+            return libdb.CODEC.name(stored, "rhythm")
+        return super().user_rhythm_name(number, timeout=timeout, lock=lock)
+
+
+class _NamesOnlyCountingBridge(_StoredNameBridge):
+    """Counts name reads (and their locks) and record reads separately."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.patch_name_calls: list[tuple[int, Any]] = []
+        self.rhythm_name_calls: list[tuple[int, Any]] = []
+        self.record_read_calls: list[tuple[str, tuple]] = []
+
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
+        self.patch_name_calls.append((number, lock))
+        return super().user_patch_name(number, timeout=timeout, lock=lock)
+
+    def user_rhythm_name(self, number, *, timeout=None, lock=None) -> str:
+        self.rhythm_name_calls.append((number, lock))
+        return super().user_rhythm_name(number, timeout=timeout, lock=lock)
+
     def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
+        self.record_read_calls.append((kind, tuple(base)))
+        return super().read_record(kind, base, timeout=timeout, lock=lock)
+
+
+class _FailingReadBridge(DemoBridge):
+    """A demo unit that never answers a name read.
+
+    ``xv.capture.read_names`` turns an ``OSError`` into a per-slot
+    failure rather than raising, so this fails every slot of the
+    destination-bank names read and the load must refuse the
+    incomplete snapshot whole.
+    """
+
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
+        raise OSError("no reply (test double)")
+
+    def user_rhythm_name(self, number, *, timeout=None, lock=None) -> str:
         raise OSError("no reply (test double)")
 
 
-class _SlowReadBridge(DemoBridge):
-    """A demo unit slow enough to cancel a destination read mid-sweep."""
+class _SlowReadBridge(_StoredNameBridge):
+    """A demo unit slow enough to cancel a destination names read."""
 
-    def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
         time.sleep(0.05)
-        return super().read_record(kind, base, timeout=timeout, lock=lock)
+        return super().user_patch_name(number, timeout=timeout, lock=lock)
 
 
 class _FailSecondWriteBridge(DemoBridge):
@@ -140,56 +194,69 @@ class _FailSecondWriteBridge(DemoBridge):
         )
 
 
-class _LockRecordingBridge(DemoBridge):
-    """A demo unit that records the lock handed to every record read."""
+class _LockRecordingBridge(_StoredNameBridge):
+    """Records the lock handed to every name read and every record read."""
 
     def __init__(self) -> None:
         super().__init__()
         self.read_locks: list[tuple] = []
+        self.name_locks: list[tuple] = []
+
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
+        self.name_locks.append((number, lock))
+        return super().user_patch_name(number, timeout=timeout, lock=lock)
+
+    def user_rhythm_name(self, number, *, timeout=None, lock=None) -> str:
+        self.name_locks.append((number, lock))
+        return super().user_rhythm_name(number, timeout=timeout, lock=lock)
 
     def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
         self.read_locks.append((kind, tuple(base), lock))
         return super().read_record(kind, base, timeout=timeout, lock=lock)
 
 
-class _AlterSlotOnSecondReadBridge(DemoBridge):
-    """One USER slot changes between the destination read and the backup.
+class _AlterSlotAtBackupBridge(_StoredNameBridge):
+    """One USER slot's NAME changes between the names read and the backup.
 
-    The first read of the slot is the pre-mapping destination read; the
-    second is the backup's read of the same slot, and it returns a
-    different invented record -- the unit changed under the fence.
+    The destination read is names only, so it sees the seeded name via
+    ``user_patch_name``; the backup is the first ``read_record`` of the
+    slot, and it returns a different invented record -- the unit
+    changed under the fence, and the backup's name for the slot no
+    longer matches the name the fence confirmed.
     """
 
     def __init__(self, altered_name: str, seed: int, slot: int = 2) -> None:
         super().__init__()
         self._altered_body = fx.record_for("patch", name=altered_name, seed=seed)
-        self._target_base = messages.user_patch_address(slot)
+        self._target_base = tuple(messages.user_patch_address(slot))
         self._target_reads = 0
 
     def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
         if kind == "patch" and tuple(base) == self._target_base:
             self._target_reads += 1
-            if self._target_reads == 2:
+            if self._target_reads == 1:
                 return bytes(self._altered_body)
         return super().read_record(kind, base, timeout=timeout, lock=lock)
 
 
-class _FailBackupReadBridge(DemoBridge):
-    """Patch reads succeed; the backup's performance reads never answer.
+class _FailBackupReadBridge(_StoredNameBridge):
+    """Name reads succeed; the backup's record reads never answer.
 
-    The destination read is patches only, so the mapping and fence
-    open; the backup sweeps all three user banks, its performance
-    reads fail, and the backup is refused whole.
+    The destination read is names only (``user_patch_name``), so the
+    mapping and fence open; the backup reads whole records, every one
+    fails, and the backup is refused whole.
     """
 
     def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
-        if kind == "performance":
-            raise OSError("performance read failed (test double)")
-        return super().read_record(kind, base, timeout=timeout, lock=lock)
+        raise OSError("backup read failed (test double)")
 
 
-class _PacedBridge(DemoBridge):
-    """Records every ``pace`` call and the gap seen inside each record op.
+class _PacedBridge(_StoredNameBridge):
+    """Records every ``pace`` call and the gap seen inside each read op.
+
+    Both a names read and a record read record their gap into
+    ``read_gaps``, so the destination names read and the backup record
+    sweep are each seen paced.
 
     ``_out._gap`` starts at the bridge's real default, 0.02, and
     ``pace`` sets it the way the real bridge's output wrapper does, so
@@ -208,6 +275,14 @@ class _PacedBridge(DemoBridge):
         super().pace(gap)
         self.pace_calls.append(gap)
         self._out._gap = gap
+
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
+        self.read_gaps.append(self._out._gap)
+        return super().user_patch_name(number, timeout=timeout, lock=lock)
+
+    def user_rhythm_name(self, number, *, timeout=None, lock=None) -> str:
+        self.read_gaps.append(self._out._gap)
+        return super().user_rhythm_name(number, timeout=timeout, lock=lock)
 
     def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
         self.read_gaps.append(self._out._gap)
@@ -242,13 +317,17 @@ class _PacedBridge(DemoBridge):
 
 
 class _PacedFailingReadBridge(_PacedBridge):
-    """Every record read fails with ``OSError``, as ``_FailingReadBridge``.
+    """Every name read fails with ``OSError``, as ``_FailingReadBridge``.
 
     The gap is recorded first, so a test can see the sweep ran paced
     even though it went nowhere.
     """
 
-    def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
+    def user_patch_name(self, number, *, timeout=None, lock=None) -> str:
+        self.read_gaps.append(self._out._gap)
+        raise OSError("no reply (test double)")
+
+    def user_rhythm_name(self, number, *, timeout=None, lock=None) -> str:
         self.read_gaps.append(self._out._gap)
         raise OSError("no reply (test double)")
 
@@ -425,22 +504,60 @@ class TestTheLoad:
                 await _to_fence(app, pilot)
                 await _fire_fence(pilot)
                 await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
-                # Rhythm and performance reads happen only in the backup
-                # sweep (the destination read is USER patches only), so
-                # their locks are the backup's locks: every one must be
-                # the app's own bridge lock, not None.
-                backup_locks = [
-                    lock
-                    for kind, _base, lock in bridge.read_locks
-                    if kind in ("rhythm", "performance")
-                ]
-                assert len(backup_locks) == 68
-                assert all(lock is app._bridge_lock for lock in backup_locks)
+                # The destination read is names only, so every record
+                # read is the backup's -- and the backup now covers
+                # only the destination bank: 128 USER patch reads, no
+                # rhythm or performance reads. Every lock handed to
+                # either sweep must be the app's own bridge lock.
+                assert len(bridge.read_locks) == 128
+                assert {kind for kind, _base, _lock in bridge.read_locks} == {"patch"}
                 assert all(
                     lock is app._bridge_lock for _kind, _base, lock in bridge.read_locks
                 )
+                assert len(bridge.name_locks) == 128
+                assert all(lock is app._bridge_lock for _n, lock in bridge.name_locks)
                 assert not app._busy
         finally:
+            favorites.close()
+            store.close()
+
+    async def test_backup_after_the_fence_reads_only_the_destination_bank(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _NamesOnlyCountingBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        _insert(store, "patch", _NAMES[1], seed=2)
+        backup_store = None
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                await _to_fence(app, pilot)
+                # The backup has not run yet: no record reads so far,
+                # because the destination read asked for names only.
+                assert bridge.record_read_calls == []
+                await _fire_fence(pilot)
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                report = app.screen
+                assert isinstance(report, ReportScreen)
+                # The backup read only USER: 128 patch reads at the
+                # USER bases, and nothing at a P-USER or R-USER base.
+                assert len(bridge.record_read_calls) == 128
+                expected_bases = {
+                    tuple(messages.user_patch_address(number))
+                    for number in range(1, 129)
+                }
+                seen_bases = {base for _kind, base in bridge.record_read_calls}
+                assert seen_bases == expected_bases
+                assert all(kind == "patch" for kind, _base in bridge.record_read_calls)
+                # The backup file holds exactly that one bank's rows.
+                backup_path = _backup_path_from_report(report.body)
+                backup_store = libdb.store(str(backup_path))
+                assert backup_store.count() == 128
+                assert not app._busy
+        finally:
+            if backup_store is not None:
+                backup_store.close()
             favorites.close()
             store.close()
 
@@ -514,12 +631,14 @@ class TestTheLoad:
 
 
 class TestDestinationRead:
-    """The destination bank is read before the mapping screen opens.
+    """The destination bank's NAMES are read before the mapping opens.
 
-    Slot 1 of the demo unit is seeded with the exact body the library
-    holds as ``Quartz Pot`` (seed 1), so it must show ``identical``;
-    slot 2 is seeded with a different invented record, ``Tin Orchard``,
-    so its current name is what the fence must name.
+    Bodies are not read here, so slot 1 -- seeded with the exact body
+    the library holds as ``Quartz Pot`` (seed 1) -- shows as a write in
+    the mapping and the fence like any other assigned slot; only after
+    the backup (which reads bodies) is it recognised as ``identical``
+    and skipped. Slot 2 is seeded with a different invented record,
+    ``Tin Orchard``, so its current name is what the fence must name.
     """
 
     def _seeded(self, store: libdb.SyxLibrary, bridge: DemoBridge) -> None:
@@ -528,10 +647,110 @@ class TestDestinationRead:
         _insert(store, "patch", _NAMES[0], seed=1)
         _insert(store, "patch", _NAMES[1], seed=2)
 
-    async def test_mapping_shows_current_names_and_identical_state(
+    async def test_destination_read_asks_for_user_names_only(
         self, tmp_path: Path
     ) -> None:
-        bridge = DemoBridge()
+        bridge = _NamesOnlyCountingBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        _insert(store, "patch", _NAMES[1], seed=2)
+        try:
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                await _to_mapping(app, pilot)
+                # 128 name reads, one per USER slot, every one under
+                # the app's bridge lock -- and not one record read:
+                # bodies are not read before the fence.
+                assert len(bridge.patch_name_calls) == 128
+                assert [number for number, _lock in bridge.patch_name_calls] == list(
+                    range(1, 129)
+                )
+                assert all(
+                    lock is app._bridge_lock for _n, lock in bridge.patch_name_calls
+                )
+                assert bridge.rhythm_name_calls == []
+                assert bridge.record_read_calls == []
+                await pilot.press("escape")
+                await _until(pilot, lambda: app.screen is screen)
+                assert bridge.record_writes == []
+                assert not app._busy
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_destination_read_asks_for_ruser_names_only(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _NamesOnlyCountingBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "rhythm", _NAMES[0], seed=1)
+        _insert(store, "rhythm", _NAMES[1], seed=2)
+        try:
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                mapping = await _to_mapping(app, pilot)
+                assert mapping.plan().bank_id == "R-USER"
+                # 4 name reads, one per R-USER slot, under the app's
+                # bridge lock -- and not one record read.
+                assert len(bridge.rhythm_name_calls) == 4
+                assert [number for number, _lock in bridge.rhythm_name_calls] == [
+                    1,
+                    2,
+                    3,
+                    4,
+                ]
+                assert all(
+                    lock is app._bridge_lock for _n, lock in bridge.rhythm_name_calls
+                )
+                assert bridge.patch_name_calls == []
+                assert bridge.record_read_calls == []
+                await pilot.press("escape")
+                await _until(pilot, lambda: app.screen is screen)
+                assert bridge.record_writes == []
+                assert not app._busy
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_destination_read_progress_label_says_reading_user_names(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _SlowReadBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        try:
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                await pilot.press("w")
+                await pilot.pause()
+                await pilot.press("i")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, CaptureProgressScreen)
+                )
+                await pilot.pause()
+                progress = app.screen
+                assert isinstance(progress, CaptureProgressScreen)
+                title = str(progress.query_one("#capture-title", Label).render())
+                hint = str(progress.query_one("#capture-hint", Static).render())
+                assert title == "Reading USER names"
+                assert "reading reading" not in title.lower()
+                assert hint == "reading names · esc/q cancel after this request"
+                await pilot.press("escape")
+                await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and not app._busy
+                    and "cancelled" in _status(screen).lower(),
+                )
+                assert bridge.record_writes == []
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_mapping_shows_current_names_and_write_state(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _StoredNameBridge()
         app, favorites, store = _build(tmp_path, bridge)
         self._seeded(store, bridge)
         try:
@@ -564,11 +783,20 @@ class TestDestinationRead:
                 await pilot.press("down")
                 await pilot.press("space")
                 await pilot.pause()
+                # Slot 1's body is identical to the source record, but
+                # no bodies were read for this screen, so the planner
+                # state is "write" -- shown as "overwrite" because
+                # "Quartz Pot" is a real program name. "identical" is
+                # decided only after the backup.
+                assert [step.state for step in mapping.plan().steps] == [
+                    "write",
+                    "write",
+                ]
                 assert [str(cell) for cell in source.get_row_at(0)] == [
                     "1",
                     _NAMES[0],
                     "1",
-                    "identical",
+                    "overwrite",
                 ]
                 assert [str(cell) for cell in source.get_row_at(1)] == [
                     "2",
@@ -592,10 +820,10 @@ class TestDestinationRead:
             favorites.close()
             store.close()
 
-    async def test_fence_names_what_it_replaces_and_skips_identical(
+    async def test_fence_names_both_writes_it_would_overwrite(
         self, tmp_path: Path
     ) -> None:
-        bridge = DemoBridge()
+        bridge = _StoredNameBridge()
         app, favorites, store = _build(tmp_path, bridge)
         self._seeded(store, bridge)
         try:
@@ -611,10 +839,13 @@ class TestDestinationRead:
                 fence = app.screen
                 assert isinstance(fence, LoadFenceScreen)
                 body = str(fence.query_one("#fence-body", Static).render())
-                assert "1 slot(s) will be overwritten" in body
+                # Both assigned slots are shown: with names only, the
+                # slot whose body is already identical cannot be told
+                # apart yet -- that skipping happens after the backup.
+                assert "2 slot(s) will be overwritten" in body
+                assert f'slot 001: "{_NAMES[0]}"' in body
                 assert f'slot 002: "{_NAMES[2]}"' in body
                 assert "unknown" not in body
-                assert "slot 001" not in body
                 await pilot.press("escape")
                 await _until(pilot, lambda: app.screen is screen)
                 await pilot.pause()
@@ -624,10 +855,44 @@ class TestDestinationRead:
             favorites.close()
             store.close()
 
+    async def test_an_identical_slot_is_skipped_after_the_backup(
+        self, tmp_path: Path
+    ) -> None:
+        # Slot 1 already holds the exact record assigned to it, but
+        # that is only known once the backup has read the bodies:
+        # the fence showed it as a write, and the worker's re-plan
+        # over the backup snapshot must skip it -- not write it --
+        # and say so in the report.
+        bridge = _StoredNameBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        self._seeded(store, bridge)
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                await _to_fence(app, pilot)
+                await _fire_fence(pilot)
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                report = app.screen
+                assert isinstance(report, ReportScreen)
+                assert "1 slot(s) written" in report.body
+                assert "1 identical step(s) already held the record" in report.body
+                written_bases = {tuple(base) for _kind, base in bridge.record_writes}
+                assert written_bases == {tuple(messages.user_patch_address(2))}
+                assert tuple(messages.user_patch_address(1)) not in written_bases
+                backup_path = _backup_path_from_report(report.body)
+                changed = json.loads(
+                    Path(f"{backup_path}.changed.json").read_text(encoding="utf-8")
+                )
+                assert changed == {"bank": "USER", "slots": [2], "written": 1}
+                assert not app._busy
+        finally:
+            favorites.close()
+            store.close()
+
     async def test_a_slot_changed_since_the_fence_read_is_not_written(
         self, tmp_path: Path
     ) -> None:
-        bridge = _AlterSlotOnSecondReadBridge("Copper Field", seed=77)
+        bridge = _AlterSlotAtBackupBridge("Copper Field", seed=77)
         app, favorites, store = _build(tmp_path, bridge)
         self._seeded(store, bridge)
         try:
@@ -654,13 +919,14 @@ class TestDestinationRead:
             favorites.close()
             store.close()
 
-    async def test_an_identical_slot_changed_since_the_read_is_not_written(
+    async def test_a_write_slot_changed_since_the_names_read_is_not_written(
         self, tmp_path: Path
     ) -> None:
-        # Slot 1 is identical at the fence, so the fence showed no write
-        # to it; by the backup it holds a different record, which the
-        # re-plan would now write -- the change, not a silent write.
-        bridge = _AlterSlotOnSecondReadBridge("Copper Field", seed=77, slot=1)
+        # Slot 1 shows as a write at the fence (its body is identical,
+        # but bodies were not read); by the backup its NAME has
+        # changed, so the name guard stops the load -- the change,
+        # not a silent write under the confirmed name.
+        bridge = _AlterSlotAtBackupBridge("Copper Field", seed=77, slot=1)
         app, favorites, store = _build(tmp_path, bridge)
         self._seeded(store, bridge)
         try:
@@ -740,7 +1006,7 @@ class TestDestinationRead:
 
 class TestLoadFile:
     async def test_o_with_one_patch_reaches_the_mapping(self, tmp_path: Path) -> None:
-        bridge = DemoBridge()
+        bridge = _StoredNameBridge()
         _seed_user_slot(bridge, 1, _NAMES[0], seed=99)
         app, favorites, store = _build(tmp_path, bridge)
         frames = fx.frames_for_record("patch", (0x30, 0, 0, 0), name=_NAMES[2], seed=3)

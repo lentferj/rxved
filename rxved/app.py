@@ -3511,11 +3511,13 @@ class RxvedApp(App):
     # --- library load: mapping, fence, backup, write ----------------------
     #
     # The order is stated once here and again in the worker, because it is
-    # the safety property of the whole flow: the destination bank is read
-    # silently first, so the mapping and the fence can name what a load
-    # would overwrite; then arm-and-fire, then the worker takes the backup
-    # and writes. The fence is the user's consent to the write, the
-    # worker's first act is the backup, and nothing is written if it fails.
+    # the safety property of the whole flow: the destination bank's NAMES
+    # are read silently first (one request per slot, bodies not read), so
+    # the mapping and the fence can name what a load would overwrite;
+    # then arm-and-fire, then the worker takes the backup -- of that one
+    # destination bank -- and writes. The fence is the user's consent to
+    # the write, the worker's first act is the backup, and nothing is
+    # written if it fails.
 
     def request_library_load(self, screen: XvLibraryScreen) -> None:
         """Open the load mapping for the rows on screen, or refuse plainly.
@@ -3676,17 +3678,19 @@ class RxvedApp(App):
         bank_id: str,
         path: Optional[str] = None,
     ) -> None:
-        """Read the destination bank, then open the mapping over what it holds.
+        """Read the destination bank's names, then open the mapping.
 
-        The mapping screen's ``target now`` column and the fence's
-        ``replaces`` lines are only honest over a real snapshot of the
-        destination bank, so that bank is read -- silently, by
-        information request, the way a library capture reads -- before
-        either screen opens. ``path`` is the picked file's path for a
-        file load, and ``None`` for rows picked in the library; the
-        read itself needs neither. A failed, cancelled or incomplete
-        read stops here (see :meth:`_finish_library_load_read`): a
-        fence that does not know what it overwrites must not open.
+        The mapping screen's ``current program`` column and the fence's
+        ``replaces`` lines are only honest over the destination bank's
+        real current names, so that bank's names are read -- silently,
+        one request per slot, bodies not read -- before either screen
+        opens. ``path`` is the picked file's path for a file load, and
+        ``None`` for rows picked in the library; the read itself needs
+        neither. A failed, cancelled or incomplete read stops here (see
+        :meth:`_finish_library_load_read`): a fence that does not know
+        what it overwrites must not open. Whether a slot already holds
+        the record being loaded (``identical``) is decided later, after
+        the backup has read the bodies.
         """
         if self._library_screen is not screen:
             self._say_on(screen, "this library is no longer the open one", refused=True)
@@ -3694,20 +3698,31 @@ class RxvedApp(App):
         if self._busy:
             self._say_on(screen, "busy", refused=True)
             return
-        # Imported here, not at module scope, so importing this module
-        # in demo mode does not pull in xv.bridge and rtmidi.
-        from xv import capture
-
+        if bank_id not in ("USER", "R-USER"):
+            self._say_on(
+                screen,
+                f"load: bank {bank_id!r} has no names-only reader; "
+                "accepted banks are USER, R-USER; nothing loaded",
+                refused=True,
+            )
+            return
         try:
-            selected = capture.selection([bank_id])
-        except (LookupError, ValueError) as exc:
+            planned = banks.bank(bank_id).count
+        except LookupError as exc:
             self._say_on(screen, f"load: {exc}; nothing loaded", refused=True)
             return
         # Set on the main thread, for the reason every other sweep in
         # this app says: a @work(thread=True) method returns at once and
         # would set the flag on its own thread.
         self._busy = True
-        progress = CaptureProgressScreen(f"reading {bank_id}", len(selected))
+        # ``CaptureProgressScreen`` prefixes the label with "Reading", so
+        # the label is just the bank and what is being read from it:
+        # "Reading USER names" -- not "Reading reading USER".
+        progress = CaptureProgressScreen(
+            f"{bank_id} names",
+            planned,
+            hint="reading names · esc/q cancel after this request",
+        )
         token = object()
         self._library_token = token
         self._capture_cancels.add(progress.cancel)
@@ -3723,7 +3738,6 @@ class RxvedApp(App):
             screen,
             items,
             bank_id,
-            selected,
             progress,
             token,
         )
@@ -3733,15 +3747,12 @@ class RxvedApp(App):
         screen: XvLibraryScreen,
         items: Tuple[SourceItem, ...],
         bank_id: str,
-        selected: Tuple[banks.Slot, ...],
         progress: CaptureProgressScreen,
         token: object,
     ) -> None:
         if token is not self._library_token:
             return
-        self._library_load_read_worker(
-            screen, items, bank_id, selected, progress, token
-        )
+        self._library_load_read_worker(screen, items, bank_id, progress, token)
 
     @work(thread=True)
     def _library_load_read_worker(
@@ -3749,27 +3760,29 @@ class RxvedApp(App):
         screen: XvLibraryScreen,
         items: Tuple[SourceItem, ...],
         bank_id: str,
-        selected: Tuple[banks.Slot, ...],
         progress: CaptureProgressScreen,
         token: object,
     ) -> None:
-        """**MIDI only.** Read one user bank; the snapshot waits for the main thread.
+        """**MIDI only.** Read one user bank's names; the snapshot waits.
 
-        ``xv.capture.capture`` takes ``_bridge_lock`` itself, per block
-        inside ``read_record``, so the lock is handed through rather
-        than held around the whole sweep. Nothing is selected and
-        nothing is written: this read exists only so the mapping and
-        the fence can name what a load would replace.
+        ``xv.capture.read_names`` takes ``_bridge_lock`` itself, per
+        request inside the bridge's name reader, so the lock is handed
+        through rather than held around the whole sweep. Nothing is
+        selected and nothing is written: this read exists only so the
+        mapping and the fence can name what a load would replace. One
+        request per slot -- a name, not a whole body -- so this is the
+        cheap read; bodies (and with them any ``identical`` decision)
+        come only with the post-fence backup.
         """
-        from xv import capture
+        from xv.capture import read_names
 
         outcome = None
         failure: Optional[BaseException] = None
         try:
             with self._paced(LIBRARY_SWEEP_GAP):
-                outcome = capture.capture(
+                outcome = read_names(
                     self.bridge,
-                    selected,
+                    bank_id,
                     cancel=progress.cancel,
                     closing=lambda: self._closing,
                     progress=lambda slot, done, total, fails, unatt: (
@@ -3830,17 +3843,20 @@ class RxvedApp(App):
         outcome: Any,
         token: object,
     ) -> None:
-        """Build the snapshot from a complete read, or stop without a mapping.
+        """Build the names snapshot from a complete read, or stop.
 
         A partial snapshot is refused whole, naming how many slots
         could not be read: opening the mapping over the slots that
         happened to answer would show ``unknown`` for the rest and
         dress that hole up as a fence that names what it overwrites.
+        The snapshot carries names only -- ``bodies`` is empty, because
+        bodies are not read here; they arrive with the backup after
+        the fence, which is where ``identical`` is decided.
         """
         if not self._retire_capture(progress, token):
             return
         self._busy = False
-        missing = outcome.planned - len(outcome.records)
+        missing = outcome.planned - len(outcome.names)
         if outcome.cancelled:
             self._say_on(
                 screen,
@@ -3864,14 +3880,7 @@ class RxvedApp(App):
         if self._library_screen is not screen:
             self._say_on(screen, "this library is no longer the open one", refused=True)
             return
-        names: Dict[int, str] = {}
-        bodies: Dict[int, bytes] = {}
-        for captured in outcome.records:
-            names[captured.slot.number] = libdb.CODEC.name(
-                captured.body, captured.slot.kind
-            ).rstrip()
-            bodies[captured.slot.number] = bytes(captured.body)
-        snapshot = Snapshot(names=names, bodies=bodies)
+        snapshot = Snapshot(names=dict(outcome.names), bodies={})
         self.push_screen(
             LoadMapScreen(items, bank_id, snapshot),
             lambda choice: self._library_load_chosen(screen, items, choice, snapshot),
@@ -3888,13 +3897,14 @@ class RxvedApp(App):
 
         Arm-and-fire comes before the backup and the write (see the
         section note above). The fence is planned over the same snapshot
-        the mapping screen showed, so its ``replaces`` lines name what
-        will be destroyed and an ``identical`` slot is already visible
-        before anything is written. The worker still re-plans over the
-        fresh backup snapshot before anything is sent -- and stops if
-        that re-plan would write a slot the fence did not show, or if a
-        slot it will write no longer holds the name and body the fence's
-        snapshot held for it.
+        the mapping screen showed -- names only, no bodies -- so its
+        ``replaces`` lines name what will be destroyed, but no slot can
+        be shown ``identical`` yet: that is decided after the backup,
+        when the worker re-plans over the fresh backup snapshot (with
+        bodies) before anything is sent. It stops if that re-plan would
+        write a slot the fence did not show, or if a slot it will write
+        no longer holds the name -- and, where the fence's snapshot had
+        a body for it, the body -- that the fence's snapshot held.
         """
         if choice is None:
             self._say_on(screen, "load cancelled; nothing sent", refused=False)
@@ -3946,9 +3956,10 @@ class RxvedApp(App):
         self._busy = True
         # The count covers the backup reads and then the writes against
         # the same ``planned``: the backup phase reports its own reads
-        # (every user-bank slot) first, and the write phase then reports
-        # its attempts against the number of planned writes. The title
-        # and hint say so, rather than calling the whole run a read.
+        # (the destination bank only -- 128 USER slots or 4 R-USER
+        # slots) first, and the write phase then reports its attempts
+        # against the number of planned writes. The title and hint say
+        # so, rather than calling the whole run a read.
         progress = CaptureProgressScreen(
             f"load {choice.bank_id}",
             len(plan.steps),
@@ -4155,15 +4166,18 @@ class RxvedApp(App):
         """**MIDI only.** Backup first, then write; report on the main thread.
 
         The order is the fence's: arm-and-fire already happened on the
-        main thread, before this worker existed. The silent read of the
-        destination bank before the mapping names what the fence
+        main thread, before this worker existed. The silent names read
+        of the destination bank before the mapping names what the fence
         overwrites, but the backup file and the write still follow the
-        consent: this worker's first act is the backup, and if it is
-        refused nothing is written. The snapshot and the re-plan over
-        it are plain data built here; the screen and every store wait
-        on the main thread. The lock handed to both the backup and the
-        writer is the app's own bridge lock. For the backup it is
-        forwarded by ``backup_user_banks`` through ``xv.capture`` to
+        consent: this worker's first act is the backup -- of the one
+        destination bank being written, not all three user banks --
+        and if it is refused nothing is written. The post-backup
+        snapshot (names AND bodies, from the backup's records for that
+        bank) and the re-plan over it are plain data built here; the
+        screen and every store wait on the main thread. The lock handed
+        to both the backup and the writer is the app's own bridge lock.
+        For the backup it is forwarded by ``backup_user_banks`` through
+        ``xv.capture`` to
         every ``read_record``, where the bridge takes it per block --
         around each block's request -- so a shutdown can step in
         between backup blocks (and reads) but never inside one. For
@@ -4184,6 +4198,7 @@ class RxvedApp(App):
                 backup = backup_user_banks(
                     self.bridge,
                     backup_path,
+                    banks=[bank_id],
                     progress=lambda slot, done, total, fails, unatt: (
                         self.call_from_thread(
                             progress.update_progress,
@@ -4211,6 +4226,9 @@ class RxvedApp(App):
                 failure_message,
             )
             return
+        # The post-backup snapshot, from the backup outcome's records
+        # for the destination bank only (the backup read only that
+        # bank; the filter keeps the snapshot to it regardless).
         names: Dict[int, str] = {}
         bodies: Dict[int, bytes] = {}
         for captured in backup.outcome.records:
@@ -4248,17 +4266,24 @@ class RxvedApp(App):
                 confirmed_by_slot = {step.slot: step for step in confirmed_plan.writing}
                 confirmed_slots = set(confirmed_by_slot)
                 # The fence must name the record actually destroyed: for
-                # every slot this re-plan will write, the name and body
-                # the backup holds must still be the name and body the
-                # fence's snapshot held -- the confirmed step's
-                # ``replaces`` and the snapshot's names/bodies for the
-                # slot. A slot changed on the unit since that read would
-                # otherwise be destroyed under a name the user never
-                # saw confirmed -- stop before writing, naming the slot
-                # and both names (the finisher's message names the
-                # backup). This covers a slot that was ``identical`` at
-                # the fence too: it is the not-shown-a-write case below,
-                # said as the change it is.
+                # every slot this re-plan will write, the name the
+                # backup holds must still be the name the fence's
+                # snapshot held -- the confirmed step's ``replaces``
+                # and the snapshot's names for the slot. Bodies are
+                # compared too, but only where the fence's snapshot HAS
+                # a body for the slot: the names-only snapshot the TUI
+                # now carries has none, so there the name compare is
+                # the whole guard (a direct caller that passed bodies
+                # still gets the body compare). A slot changed on the
+                # unit since that read would otherwise be destroyed
+                # under a name the user never saw confirmed -- stop
+                # before writing, naming the slot and both names (the
+                # finisher's message names the backup). This also
+                # covers a slot that was ``identical`` at the fence
+                # (a bodies-carrying snapshot): it is the
+                # not-shown-a-write case below, said as the change it
+                # is. A former write turning ``identical`` in this
+                # re-plan needs no such stop: it is simply skipped.
                 confirmed_any_by_slot = {
                     step.slot: step for step in confirmed_plan.steps
                 }
@@ -4276,7 +4301,10 @@ class RxvedApp(App):
                             slot, confirmed_step.replaces if confirmed_step else ""
                         )
                         name_differs = new_name != old_name
-                        body_differs = confirmed_snapshot.bodies.get(slot) != new_body
+                        body_differs = (
+                            slot in confirmed_snapshot.bodies
+                            and confirmed_snapshot.bodies.get(slot) != new_body
+                        )
                     elif slot in confirmed_by_slot:
                         old_name = confirmed_by_slot[slot].replaces
                         name_differs = new_name != old_name
@@ -4549,7 +4577,8 @@ class RxvedApp(App):
         """The load report: written, skipped, failed, mismatched, undo."""
         lines = [
             f"load into {plan.bank_id}: {len(outcome.written)} slot(s) written",
-            f"skipped: {len(plan.identical)} identical step(s), "
+            f"skipped: {len(plan.identical)} identical step(s) "
+            f"already held the record, "
             f"{len(plan.refused)} refused step(s)",
         ]
         for step in plan.refused:

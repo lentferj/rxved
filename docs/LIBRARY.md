@@ -12,7 +12,8 @@ not a librarian: nothing is selected, and nothing is written to stored
 user memory except by `db-restore`, which puts **one** stored patch or
 rhythm record into a user slot it names, and only after writing a full
 backup of all three user banks to its own file; `db-load` does the same
-for a mapped batch, and `db-undo-load` is the way back from one. A
+for a mapped batch, except that its backup covers only the bank it
+writes, and `db-undo-load` is the way back from one. A
 pre-listen loads the **temporary patch area** -- the edit buffer,
 discarded at power-off -- and nothing else.
 
@@ -54,16 +55,17 @@ again by the next preview or power cycle; a conversion goes through
 the JV temporary patch area and restores the edit buffer afterwards
 (see "Converting JV-1080 patches through the unit" below). The
 one-record `db-restore` and the batch load are fenced the way
-`perf-store` is: a full user-bank backup is written and read back first
-(an incomplete backup is
-a refusal, not a warning), the destination is named with the contents it
-is about to lose, `--yes` is required, and every block is read back and
-compared afterwards. The batch load is fenced the same way, plus a
-mapping-and-fire screen in the TUI (see "Loading records into the user
-banks" below), and names every destination it overwrites with the name
-it holds. A performance is not restorable this way -- it has
-one writer already (`perf-restore`), and one writer per area is what keeps
-the fence auditable.
+`perf-store` is: a full backup is written and read back first
+(an incomplete backup is a refusal, not a warning) -- `db-restore`'s
+covers all three user banks, a load's only the bank it writes -- the
+destination is named with the contents it is about to lose, `--yes` is
+required, and every block is read back and compared afterwards. The
+batch load is fenced the same way, plus a mapping-and-fire screen in
+the TUI (see "Loading records into the user banks" below), and names
+every destination it overwrites with the name it holds. A performance
+is not restorable this way -- it has one writer already
+(`perf-restore`), and one writer per area is what keeps the fence
+auditable.
 
 Excluded from this wave: auto-preview on cursor moves (it would have to
 send from the main thread), auditioning a rhythm set or a performance (no
@@ -247,13 +249,20 @@ file), mapped to destination slots, then written.
 - Without `--yes` it prints the full plan -- one line per destination
   slot, naming the record going in and the name it will replace -- and
   exits 2 having sent nothing.
-- It takes a full backup of all three user banks (`USER`, `R-USER`,
-  `P-USER`: 196 slots) to its own file before the first write, and
-  refuses if that backup is incomplete.
+- It takes a full backup of only the bank being written -- the 128
+  `USER` slots for a `USER` load, the 4 `R-USER` slots for an `R-USER`
+  load -- to its own file before the first write, and refuses if that
+  backup is incomplete. (`db-restore` is unchanged: it still backs up
+  all three user banks.)
+- After that backup, the fence's names are checked against what the
+  backup holds, per slot; a slot that changed since the names were
+  read stops the load before anything is written.
 - Each destination is verified by reading every block back; a block
   that does not match is reported, not claimed as written.
-- Records identical to what a slot already holds are skipped, and said
-  to be identical.
+- Records identical to what a slot already holds -- byte-for-byte what
+  the slot holds -- are skipped, and said to be identical. That can
+  only be known with bodies rather than names, so it is decided after
+  the backup, in the worker (see the TUI paragraph below).
 - The default pace is 0.1 s per message (`--gap`), the only pace proven
   on the maintainer's unit.
 - Exit codes: 0 complete, 1 partial or a block that did not verify, 2
@@ -269,27 +278,44 @@ feature at all -- `perf-store` and `perf-restore` remain the only
 `rxvcli db-undo-load BACKUP --yes` writes back only the slots that a
 load run changed (the run records them in a `<backup>.changed.json`
 file beside the backup), through the same fence, taking its own
-backup first. It is the way back from a load.
+backup first -- only of the bank its record names. It still reads
+older three-bank backups. It is the way back from a load.
 
 TUI: the library screen's `i` (send) hands the rows on screen to the
 load flow instead of refusing; a second binding on the same screen
 loads a file directly, without importing it into the library first.
-Both open the same mapping screen: one row per source record with `#`,
-name, target slot, state (`free`/`overwrites`/`identical`/`refused`)
-and what the target currently holds; `space` assigns, digits then
-`enter` type a slot, `u` unassigns, `A` assigns all, `ctrl+s` accepts.
-Then a separate fence screen lists every slot that will be overwritten,
-with the name it holds; `a` arms, `w` fires, and moving the cursor or
-pressing any other key disarms. The write runs in a worker that does
-MIDI only, with the progress modal and `Esc` cancelling after the
-record in flight; the run ends with a report modal naming what was
-written, what did not verify, the backup path and the undo command.
+Pressing `i`/`o` reads **names only** for the destination bank -- one
+request per slot (128 for `USER`, 4 for `R-USER`), the same read the
+startup name read uses -- before the mapping screen opens. (It used to
+read the whole destination bank first: 9 requests per patch slot, 1,152
+for `USER`.) Both open the same mapping screen: one row per source
+record with `#`, name, target slot, state
+(`free`/`overwrites`/`identical`/`refused`) and what the target
+currently holds; `space` assigns, digits then `enter` type a slot, `u`
+unassigns, `A` assigns all, `ctrl+s` accepts. Then a separate fence
+screen lists every slot that will be overwritten, with the name it
+holds; `a` arms, `w` fires, and moving the cursor or pressing any
+other key disarms. After the backup the fence's names are checked
+against what the backup holds, per slot, and a slot that changed since
+the names were read stops the load before anything is written. A
+slot's `identical` state can only be known with bodies, so it is
+decided after the backup, in the worker: the fence therefore may list
+a slot that is then skipped as identical, never fewer slots than will
+be written. The write runs in a worker that does MIDI only, with the
+progress modal and `Esc` cancelling after the record in flight; the
+run ends with a report modal naming what was written, what did not
+verify, the backup path and the undo command.
 
 Not established yet: the feature has not been run against the hardware;
-a full 196-slot capture after a load-and-undo cycle is still to be
-compared with the verified backup; and the "identical" check compares
-bytes only, so a record that differs only in a name field is a write,
-not a skip.
+a capture of the bank written after a load-and-undo cycle is still to
+be compared with the verified backup; and the "identical" check
+compares bytes only, so a record that differs only in a name field is
+a write, not a skip. The saved read cost is an estimate only -- the
+old whole-bank read plus the old three-bank backup (1,152 requests for
+`USER`, 368 for `R-USER`, about 2,300 for `P-USER`) at the 0.1 s pace
+is roughly two minutes plus roughly six minutes, request count times
+the gap, not measured -- and the hardware timing of the names read and
+the narrower backup is not yet measured on the unit.
 
 ## Command line
 
@@ -306,7 +332,7 @@ a bridge, even with `--scan`.
 | `db-dedupe` | `--report` (default) or `--discard` (local and permanent) |
 | `db-capture` | repeated `--bank {USER,R-USER,P-USER}`, optional repeated `--slot N` (1-based) |
 | `db-load` | `(--file PATH [--record N ...]` / `--id N ...`), `--bank USER\|R-USER`, `--whole` or `--map SRC:DST`, `--yes`, `--gap SECONDS`, `--backup PATH`, `--db PATH` (see "Loading records into the user banks") |
-| `db-undo-load BACKUP` | writes back only the slots a load run changed; takes its own backup first |
+| `db-undo-load BACKUP` | writes back only the slots a load run changed; takes its own backup first, of the bank its record names (older three-bank backups still read) |
 
 Exit codes:
 

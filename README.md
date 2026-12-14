@@ -251,12 +251,15 @@ rxved is a terminal browser for the Roland XV-2020 that displays the three numbe
 - **Load library or file records into the user banks.** `rxvcli db-load`
   takes stored patch or rhythm records (from the library, or from a file
   with `--record`) and writes them into the `USER` or `R-USER` bank slots,
-  mapped by `--whole` or `--map SRC:DST`; a full backup of all three user
-  banks is taken first and every destination block is read back, records
+  mapped by `--whole` or `--map SRC:DST`; a full backup of only the bank
+  being written is taken first (`db-restore` still backs up all three
+  user banks) and every destination block is read back, records
   identical to what a slot already holds are skipped, and
   `rxvcli db-undo-load BACKUP` writes back only the slots the run
-  changed. The library screen's `i` and its file binding open the same
-  mapping flow. Performances are not written this way.
+  changed, backing up only the bank its record names. The library
+  screen's `i` and its file binding open the same mapping flow, reading
+  names only for the destination bank first. Performances are not
+  written this way.
 - **A CLI** (`rxvcli`) for everything, most of which needs no synth at all.
 - **Multi-mode setup** (`m`) — all 16 Performance Parts editable, with a report on why any channel is silent.
 
@@ -567,12 +570,13 @@ rxvcli db-restore --id 12 --bank USER --slot 5 --yes   # **DESTRUCTIVE**
 rxvcli db-load --file PATCHES.syx --bank USER --whole --yes
                                   # **DESTRUCTIVE** -- load file records into
                                   #   the chosen user slots; takes a full
-                                  #   three-bank backup first and verifies
-                                  #   every block by read-back
+                                  #   backup of the bank it writes first
+                                  #   and verifies every block by read-back
 rxvcli db-undo-load BACKUP --yes
                                   # **DESTRUCTIVE** -- undo a load: writes
                                   #   back only the slots the run changed,
-                                  #   with a backup first
+                                  #   with a backup first of the bank its
+                                  #   record names
 rxvcli db-dedupe                  # report duplicate groups (--discard to clean)
 rxvcli db-fav ID                  # toggle a stored record's favourite mark
 rxvcli db-rate ID 0-5             # rate a stored record

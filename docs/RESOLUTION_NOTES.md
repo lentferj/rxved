@@ -1499,13 +1499,19 @@ file beside the backup).
   `R-USER`; a patch aimed at `R-USER` or a rhythm set at `USER`; two
   records aimed at one slot; a slot outside the bank; a record of the
   wrong width.
-- It takes a full backup of all three user banks (`USER`, `R-USER`,
-  `P-USER`: 196 slots) to its own file before the first write, and
-  refuses if that backup is incomplete.
+- It takes a full backup of only the bank being written -- the 128
+  `USER` slots for a `USER` load, the 4 `R-USER` slots for an `R-USER`
+  load -- to its own file before the first write, and refuses if that
+  backup is incomplete. (`db-restore` is unchanged: it still backs up
+  all three user banks.)
+- After that backup, the fence's names are checked against what the
+  backup holds, per slot; a slot that changed since the names were
+  read stops the load before anything is written.
 - Each destination is verified by reading every block back; a block
   that does not match is reported, not claimed as written.
 - Records identical to what a slot already holds are skipped, and said
-  to be identical.
+  to be identical. That state can only be known with bodies rather
+  than names, so it is decided after the backup, in the worker.
 - The default pace is 0.1 s per message (`--gap`), the only pace proven
   on the maintainer's unit.
 - Exit codes: 0 complete, 1 partial or a block that did not verify, 2
@@ -1515,13 +1521,22 @@ file beside the backup).
 **The TUI.** The library screen's `i` (send) hands the rows on screen
 to the load flow instead of refusing; a second binding on the same
 screen loads a file directly, without importing it into the library
-first. Both open the same mapping screen: one row per source record
+first. Pressing `i`/`o` reads names only for the destination bank --
+one request per slot (128 for `USER`, 4 for `R-USER`), the same read
+the startup name read uses -- before the mapping screen opens. Both
+open the same mapping screen: one row per source record
 with `#`, name, target slot, state (`free`/`overwrites`/`identical`/
 `refused`) and what the target currently holds; `space` assigns,
 digits then `enter` type a slot, `u` unassigns, `A` assigns all,
 `ctrl+s` accepts. Then a separate fence screen lists every slot that
 will be overwritten, with the name it holds; `a` arms, `w` fires,
-and moving the cursor or pressing any other key disarms. The write
+and moving the cursor or pressing any other key disarms. After the
+backup the fence's names are checked against what the backup holds,
+per slot, and a slot that changed since the names were read stops the
+load before anything is written. A slot's `identical` state can only
+be known with bodies, so it is decided after the backup, in the
+worker: the fence therefore may list a slot that is then skipped as
+identical, never fewer slots than will be written. The write
 runs in a worker that does MIDI only, with the progress modal and
 `Esc` cancelling after the record in flight; the run ends with a
 report modal naming what was written, what did not verify, the backup
@@ -1530,15 +1545,47 @@ path and the undo command.
 **The fence wording (proposal for CLAUDE.md).** "The third fenced
 user-memory write is a batch load: `rxvcli db-load`, its TUI
 mapping-and-fence flow, and `db-undo-load` for the way back. All of
-them take a full three-bank backup first, name every destination they
-overwrite by its current name, verify every block by read-back, and
-are never one keystroke from the browser. Adding a fourth remains a
-decision to make deliberately."
+them take a full backup of the bank they write first, name every
+destination they overwrite by its current name, verify every block by
+read-back, and are never one keystroke from the browser. Adding a
+fourth remains a decision to make deliberately."
 
 **Still unestablished.**
 
 - The feature has not been run against the hardware.
-- A full 196-slot capture after a load-and-undo cycle is still to be
-  compared with the verified backup.
+- A capture of the bank written after a load-and-undo cycle is still
+  to be compared with the verified backup.
 - The "identical" check compares bytes only, so a record that differs
   only in a name field is a write, not a skip.
+
+**Addendum 2026-12-14: read cost.** The TUI load used to read the
+whole destination bank before showing the mapping screen -- for a
+patch, 9 requests per slot, 1,152 for `USER` -- and then took a full
+backup of all three user banks (`USER` 1,152 requests, `R-USER` 368,
+`P-USER` about 2,300). At the 0.1 s pace that is roughly two minutes
+plus roughly six minutes. Those are estimates -- request count times
+the gap, not measured -- and are labelled as such here and in
+`docs/LIBRARY.md`.
+
+Now pressing `i`/`o` reads names only for the destination bank: one
+request per slot (`USER` 128, `R-USER` 4), the same read the startup
+name read uses. A slot's `identical` state -- the new record is
+byte-for-byte what the slot holds -- can only be known with bodies, so
+it is decided after the backup, in the worker: the fence therefore
+may list a slot that is then skipped as identical, never fewer slots
+than will be written. The backup covers only the bank being written
+(a `USER` load backs up the 128 `USER` slots; an `R-USER` load the 4
+`R-USER` slots); `db-undo-load` backs up only the bank its record
+names, and still reads older three-bank backups. `db-restore` is
+unchanged and still backs up all three banks. After the backup the
+fence's names are checked against what the backup holds, per slot; a
+slot that changed since the names were read stops the load before
+anything is written.
+
+The rationale is the fence rule itself, restated for a load: the
+**destination** is read in full and saved first. The destination of a
+load is the bank written, so `P-USER`'s performances do not belong in
+a patch load's backup. The 0.1 s gap is unchanged -- 20 ms wedged the
+unit (§15), and the true minimum is unmeasured (TODO 16). The hardware
+timing of the names read and the narrower backup is not yet measured
+on the unit (TODO 21).

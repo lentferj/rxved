@@ -38,6 +38,7 @@ from typing import Any
 
 from textual.pilot import Pilot
 from textual.widgets import DataTable, Label, Static
+from vinsynlib.ui.modals import ChoiceScreen
 
 import rxved_fixtures as fx
 from rxved.app import RxvedApp
@@ -187,6 +188,78 @@ class _FailBackupReadBridge(DemoBridge):
         return super().read_record(kind, base, timeout=timeout, lock=lock)
 
 
+class _PacedBridge(DemoBridge):
+    """Records every ``pace`` call and the gap seen inside each record op.
+
+    ``_out._gap`` starts at the bridge's real default, 0.02, and
+    ``pace`` sets it the way the real bridge's output wrapper does, so
+    a worker that paces a sweep at 0.1 s and restores afterwards reads
+    0.1 inside the sweep and 0.02 again once it has finished.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._out = SimpleNamespace(_gap=0.02)
+        self.pace_calls: list[float] = []
+        self.read_gaps: list[float] = []
+        self.write_gaps: list[float] = []
+
+    def pace(self, gap: float) -> None:
+        super().pace(gap)
+        self.pace_calls.append(gap)
+        self._out._gap = gap
+
+    def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
+        self.read_gaps.append(self._out._gap)
+        return super().read_record(kind, base, timeout=timeout, lock=lock)
+
+    def write_record_blocks(
+        self,
+        kind,
+        base,
+        body,
+        *,
+        on_progress=None,
+        verify=True,
+        timeout=None,
+        lock=None,
+    ):
+        self.write_gaps.append(self._out._gap)
+        return super().write_record_blocks(
+            kind,
+            base,
+            body,
+            on_progress=on_progress,
+            verify=verify,
+            timeout=timeout,
+            lock=lock,
+        )
+
+    def clear_recorded(self) -> None:
+        self.pace_calls.clear()
+        self.read_gaps.clear()
+        self.write_gaps.clear()
+
+
+class _PacedFailingReadBridge(_PacedBridge):
+    """Every record read fails with ``OSError``, as ``_FailingReadBridge``.
+
+    The gap is recorded first, so a test can see the sweep ran paced
+    even though it went nowhere.
+    """
+
+    def read_record(self, kind, base, *, timeout=None, lock=None) -> bytes:
+        self.read_gaps.append(self._out._gap)
+        raise OSError("no reply (test double)")
+
+
+class _NoPaceBridge(DemoBridge):
+    """A demo unit with no ``pace`` to call: ``getattr(bridge, "pace", None)``
+    is ``None``, which is the path the pacing helper must survive."""
+
+    pace = None  # type: ignore[assignment]
+
+
 def _seed_user_slot(bridge: DemoBridge, number: int, name: str, seed: int) -> bytes:
     """Put an invented record in a USER slot of the demo unit.
 
@@ -209,10 +282,13 @@ async def _until(pilot: Pilot[None], predicate: Any, tries: int = 600) -> None:
     raise AssertionError("condition never became true")
 
 
-async def _open_library(app: RxvedApp, pilot: Pilot[None]) -> XvLibraryScreen:
-    app._current_bank = "USER"
-    app._fill_slots("USER")
-    app.query_one("#bank-table", DataTable).move_cursor(row=0)
+async def _open_library(
+    app: RxvedApp, pilot: Pilot[None], *, bank: str = "USER"
+) -> XvLibraryScreen:
+    index = app._bank_ids.index(bank)
+    app._current_bank = bank
+    app._fill_slots(bank)
+    app.query_one("#bank-table", DataTable).move_cursor(row=index)
     await pilot.pause()
     await pilot.press("L")
     await _until(pilot, lambda: isinstance(app.screen, XvLibraryScreen))
@@ -995,6 +1071,148 @@ class TestCursorIsSilent:
                     await pilot.pause()
                 assert bridge.record_writes == []
                 assert bridge.selected_log == []
+        finally:
+            favorites.close()
+            store.close()
+
+
+class TestSweepPacing:
+    """Library sweeps run at 0.1 s and put the previous gap back.
+
+    At the bridge's default 20 ms gap the XV-2020 stalls partway
+    through a sweep and goes silent until power-cycled
+    (docs/RESOLUTION_NOTES.md §15, §19); 0.1 s completes full sweeps.
+    ``_PacedBridge`` starts at 0.02 and records the gap inside every
+    record read/write, so "paced during, restored after" is asserted
+    on what the sweep actually saw, not on what was sent.
+    """
+
+    async def test_destination_read_is_paced_and_restored(self, tmp_path: Path) -> None:
+        bridge = _PacedBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                bridge.clear_recorded()
+                await _to_mapping(app, pilot)
+                assert bridge.read_gaps
+                assert all(gap == 0.1 for gap in bridge.read_gaps)
+                assert bridge.pace_calls == [0.1, 0.02]
+                assert bridge._out._gap == 0.02
+                await pilot.press("escape")
+                await _until(
+                    pilot,
+                    lambda: isinstance(app.screen, XvLibraryScreen) and not app._busy,
+                )
+                assert bridge._out._gap == 0.02
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_backup_and_write_are_paced_and_restored(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _PacedBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        _insert(store, "patch", _NAMES[1], seed=2)
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                await _to_mapping(app, pilot)
+                # The destination read is done; only the backup+write
+                # worker's pacings are interesting from here on.
+                bridge.clear_recorded()
+                await pilot.press("space")
+                await pilot.press("down")
+                await pilot.press("space")
+                await pilot.pause()
+                await pilot.press("ctrl+s")
+                await _until(pilot, lambda: isinstance(app.screen, LoadFenceScreen))
+                await _fire_fence(pilot)
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                assert bridge.read_gaps
+                assert all(gap == 0.1 for gap in bridge.read_gaps)
+                assert bridge.write_gaps
+                assert all(gap == 0.1 for gap in bridge.write_gaps)
+                # One pace+restore for the backup sweep, one for the
+                # writes: neither phase leaves the unit paced.
+                assert bridge.pace_calls == [0.1, 0.02, 0.1, 0.02]
+                assert bridge._out._gap == 0.02
+                assert not app._busy
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_gap_is_restored_when_the_destination_read_fails(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _PacedFailingReadBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        try:
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                bridge.clear_recorded()
+                await pilot.press("w")
+                await pilot.pause()
+                await pilot.press("i")
+                await _until(pilot, lambda: "could not be read" in _status(screen))
+                await pilot.pause()
+                assert app.screen is screen
+                assert bridge.read_gaps
+                assert all(gap == 0.1 for gap in bridge.read_gaps)
+                assert bridge.pace_calls == [0.1, 0.02]
+                assert bridge._out._gap == 0.02
+                assert not app._busy
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_capture_is_paced_and_restored(self, tmp_path: Path) -> None:
+        bridge = _PacedBridge()
+        app, favorites, store = _build(tmp_path, bridge)
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot, bank="R-USER")
+                assert len(app._library_selection or ()) == 4
+                bridge.clear_recorded()
+                await pilot.press("c")
+                await _until(pilot, lambda: isinstance(app.screen, ChoiceScreen))
+                # Bypass the duplicate policy and let the shared walk insert.
+                await pilot.press("down", "enter")
+                await _until(pilot, lambda: store.count() == 4)
+                assert bridge.read_gaps
+                assert all(gap == 0.1 for gap in bridge.read_gaps)
+                assert bridge.pace_calls == [0.1, 0.02]
+                assert bridge._out._gap == 0.02
+                assert not app._busy
+        finally:
+            favorites.close()
+            store.close()
+
+    async def test_a_bridge_without_pace_does_not_crash_the_workers(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = _NoPaceBridge()
+        assert getattr(bridge, "pace", None) is None
+        app, favorites, store = _build(tmp_path, bridge)
+        _insert(store, "patch", _NAMES[0], seed=1)
+        _insert(store, "patch", _NAMES[1], seed=2)
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                # The destination-read worker opens the mapping...
+                await _to_fence(app, pilot)
+                # ... and the backup+write worker completes the load.
+                await _fire_fence(pilot)
+                await _until(pilot, lambda: isinstance(app.screen, ReportScreen))
+                report = app.screen
+                assert isinstance(report, ReportScreen)
+                assert "2 slot(s) written" in report.body
+                assert len(bridge.record_writes) == 2
+                assert not app._busy
         finally:
             favorites.close()
             store.close()

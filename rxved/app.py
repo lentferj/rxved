@@ -54,6 +54,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -147,6 +148,14 @@ _BRIDGE_ERRORS = (
     RuntimeError,
     SystemError,
 )
+
+#: The send pace for the library sweeps in this app (seconds). At the
+#: bridge's default 20 ms gap the XV-2020 stalls partway through a sweep
+#: and goes silent until power-cycled; 0.1 s completes full sweeps on the
+#: hardware (docs/RESOLUTION_NOTES.md §15, §19 -- the same value as
+#: ``xv.jvconvert.JV_PACE``, kept as one constant here so the load and
+#: capture workers share it rather than each inventing a gap).
+LIBRARY_SWEEP_GAP = 0.1
 
 
 # Screens, the legend and the multi-mode table live in :mod:`rxved.screens`;
@@ -3031,6 +3040,35 @@ class RxvedApp(App):
             return
         self._library_capture_worker(screen, selection, notes, progress, token)
 
+    @contextlib.contextmanager
+    def _paced(self, gap: float) -> Iterator[None]:
+        """Pace the bridge at ``gap`` for the block, then put the old gap back.
+
+        Runs inside the worker thread that owns the sweep: the pace
+        change is a plain attribute write on the bridge's output
+        wrapper, so no lock is needed (the JV conversion worker did
+        exactly this). The previous gap is read the same way, and put
+        back only when it was a real number -- a bridge with no output
+        wrapper (the demo bridge, say) has no previous gap to restore,
+        and a bridge with no ``pace`` at all is simply left alone. The
+        restore sits in ``finally``, so a refused, cancelled or failed
+        sweep never leaves the unit paced at this sweep's gap. Touches
+        nothing but the bridge, so it is safe to enter from a worker.
+        """
+        pace = getattr(self.bridge, "pace", None)
+        previous = getattr(getattr(self.bridge, "_out", None), "_gap", None)
+        try:
+            if pace is not None:
+                pace(gap)
+            yield
+        finally:
+            if (
+                pace is not None
+                and isinstance(previous, (int, float))
+                and not isinstance(previous, bool)
+            ):
+                pace(previous)
+
     @work(thread=True)
     def _library_capture_worker(
         self,
@@ -3054,21 +3092,22 @@ class RxvedApp(App):
         outcome = None
         failure: Optional[BaseException] = None
         try:
-            outcome = capture.capture(
-                self.bridge,
-                selection,
-                cancel=progress.cancel,
-                closing=lambda: self._closing,
-                progress=lambda slot, done, total, fails, unatt: (
-                    self.call_from_thread(
-                        progress.update_progress,
-                        done,
-                        failures=fails,
-                        unattempted=unatt,
-                    )
-                ),
-                lock=self._bridge_lock,
-            )
+            with self._paced(LIBRARY_SWEEP_GAP):
+                outcome = capture.capture(
+                    self.bridge,
+                    selection,
+                    cancel=progress.cancel,
+                    closing=lambda: self._closing,
+                    progress=lambda slot, done, total, fails, unatt: (
+                        self.call_from_thread(
+                            progress.update_progress,
+                            done,
+                            failures=fails,
+                            unattempted=unatt,
+                        )
+                    ),
+                    lock=self._bridge_lock,
+                )
         except _BRIDGE_ERRORS as exc:
             failure = exc
         if failure is not None:
@@ -3365,37 +3404,27 @@ class RxvedApp(App):
             self._authorize_library_jv, screen, progress, token
         ):
             return
-        pace = getattr(self.bridge, "pace", None)
-        previous = getattr(getattr(self.bridge, "_out", None), "_gap", None)
         outcome = None
         failure: Optional[BaseException] = None
         try:
-            if pace is not None:
-                pace(jvconvert.JV_PACE)
-            outcome = jvconvert.convert(
-                self.bridge,
-                patches,
-                cancel=progress.cancel,
-                closing=lambda: self._closing,
-                progress=lambda patch, done, total, fails, unatt: (
-                    self.call_from_thread(
-                        progress.update_progress,
-                        done,
-                        failures=fails,
-                        unattempted=unatt,
-                    )
-                ),
-                lock=self._bridge_lock,
-            )
+            with self._paced(jvconvert.JV_PACE):
+                outcome = jvconvert.convert(
+                    self.bridge,
+                    patches,
+                    cancel=progress.cancel,
+                    closing=lambda: self._closing,
+                    progress=lambda patch, done, total, fails, unatt: (
+                        self.call_from_thread(
+                            progress.update_progress,
+                            done,
+                            failures=fails,
+                            unattempted=unatt,
+                        )
+                    ),
+                    lock=self._bridge_lock,
+                )
         except _BRIDGE_ERRORS as exc:
             failure = exc
-        finally:
-            if (
-                pace is not None
-                and isinstance(previous, (int, float))
-                and not isinstance(previous, bool)
-            ):
-                pace(previous)
         if failure is not None:
             self.call_from_thread(
                 self._library_jv_failed,
@@ -3737,21 +3766,22 @@ class RxvedApp(App):
         outcome = None
         failure: Optional[BaseException] = None
         try:
-            outcome = capture.capture(
-                self.bridge,
-                selected,
-                cancel=progress.cancel,
-                closing=lambda: self._closing,
-                progress=lambda slot, done, total, fails, unatt: (
-                    self.call_from_thread(
-                        progress.update_progress,
-                        done,
-                        failures=fails,
-                        unattempted=unatt,
-                    )
-                ),
-                lock=self._bridge_lock,
-            )
+            with self._paced(LIBRARY_SWEEP_GAP):
+                outcome = capture.capture(
+                    self.bridge,
+                    selected,
+                    cancel=progress.cancel,
+                    closing=lambda: self._closing,
+                    progress=lambda slot, done, total, fails, unatt: (
+                        self.call_from_thread(
+                            progress.update_progress,
+                            done,
+                            failures=fails,
+                            unattempted=unatt,
+                        )
+                    ),
+                    lock=self._bridge_lock,
+                )
         except _BRIDGE_ERRORS as exc:
             failure = exc
         if failure is not None:
@@ -4150,20 +4180,21 @@ class RxvedApp(App):
         backup: Any = None
         failure_message = ""
         try:
-            backup = backup_user_banks(
-                self.bridge,
-                backup_path,
-                progress=lambda slot, done, total, fails, unatt: (
-                    self.call_from_thread(
-                        progress.update_progress,
-                        done,
-                        failures=fails,
-                        unattempted=unatt,
-                    )
-                ),
-                cancel=progress.cancel,
-                lock=self._bridge_lock,
-            )
+            with self._paced(LIBRARY_SWEEP_GAP):
+                backup = backup_user_banks(
+                    self.bridge,
+                    backup_path,
+                    progress=lambda slot, done, total, fails, unatt: (
+                        self.call_from_thread(
+                            progress.update_progress,
+                            done,
+                            failures=fails,
+                            unattempted=unatt,
+                        )
+                    ),
+                    cancel=progress.cancel,
+                    lock=self._bridge_lock,
+                )
         except BackupRefused as exc:
             failure_message = str(exc)
         except _BRIDGE_ERRORS as exc:
@@ -4291,14 +4322,15 @@ class RxvedApp(App):
                         f"{extra} that the fence did not show; nothing written",
                     )
                     return
-            outcome = write(
-                self.bridge,
-                plan.steps,
-                cancel=progress.cancel,
-                closing=lambda: self._closing,
-                progress=write_progress,
-                lock=self._bridge_lock,
-            )
+            with self._paced(LIBRARY_SWEEP_GAP):
+                outcome = write(
+                    self.bridge,
+                    plan.steps,
+                    cancel=progress.cancel,
+                    closing=lambda: self._closing,
+                    progress=write_progress,
+                    lock=self._bridge_lock,
+                )
         except _BRIDGE_ERRORS as exc:
             # ``xv.userwrite.write`` lets a plain device
             # ``ValueError``/``RuntimeError`` propagate, so there is no

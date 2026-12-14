@@ -538,37 +538,50 @@ class TestDestinationRead:
             async with app.run_test() as pilot:
                 screen = await _open_library(app, pilot)
                 mapping = await _to_mapping(app, pilot)
-                table = mapping.query_one("#map-table", DataTable)
-                assert [str(cell) for cell in table.get_row_at(0)] == [
+                source = mapping.query_one("#source-table", DataTable)
+                slots = mapping.query_one("#slot-table", DataTable)
+                assert [str(cell) for cell in source.get_row_at(0)] == [
                     "1",
                     _NAMES[0],
                     "—",
                     "free",
-                    _NAMES[0],
                 ]
-                assert [str(cell) for cell in table.get_row_at(1)] == [
+                assert [str(cell) for cell in source.get_row_at(1)] == [
                     "2",
                     _NAMES[1],
                     "—",
                     "free",
+                ]
+                assert [str(cell) for cell in slots.get_row_at(0)] == [
+                    "1",
+                    _NAMES[0],
+                ]
+                assert [str(cell) for cell in slots.get_row_at(1)] == [
+                    "2",
                     _NAMES[2],
                 ]
                 await pilot.press("space")
                 await pilot.press("down")
                 await pilot.press("space")
                 await pilot.pause()
-                assert [str(cell) for cell in table.get_row_at(0)] == [
+                assert [str(cell) for cell in source.get_row_at(0)] == [
                     "1",
                     _NAMES[0],
                     "1",
                     "identical",
-                    _NAMES[0],
                 ]
-                assert [str(cell) for cell in table.get_row_at(1)] == [
+                assert [str(cell) for cell in source.get_row_at(1)] == [
                     "2",
                     _NAMES[1],
                     "2",
                     "write",
+                ]
+                assert [str(cell) for cell in slots.get_row_at(0)] == [
+                    "1",
+                    _NAMES[0],
+                ]
+                assert [str(cell) for cell in slots.get_row_at(1)] == [
+                    "2",
                     _NAMES[2],
                 ]
                 await pilot.press("escape")
@@ -744,12 +757,16 @@ class TestLoadFile:
                 await _until(pilot, lambda: isinstance(app.screen, LoadMapScreen))
                 mapping = app.screen
                 assert isinstance(mapping, LoadMapScreen)
-                table = mapping.query_one("#map-table", DataTable)
-                assert [str(cell) for cell in table.get_row_at(0)] == [
+                source = mapping.query_one("#source-table", DataTable)
+                slots = mapping.query_one("#slot-table", DataTable)
+                assert [str(cell) for cell in source.get_row_at(0)] == [
                     "1",
                     _NAMES[2],
                     "—",
                     "free",
+                ]
+                assert [str(cell) for cell in slots.get_row_at(0)] == [
+                    "1",
                     _NAMES[0],
                 ]
                 await pilot.press("A")

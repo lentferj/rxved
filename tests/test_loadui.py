@@ -24,6 +24,7 @@ name, per CLAUDE.md, and nothing opens a port: the screens are pure UI.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -57,8 +58,16 @@ class _App(App[None]):
         self.exit()
 
 
-def _rows(screen: LoadMapScreen) -> list[list[str]]:
-    table = screen.query_one("#map-table", DataTable)
+def _source_rows(screen: LoadMapScreen) -> list[list[str]]:
+    table = screen.query_one("#source-table", DataTable)
+    return [
+        [str(cell) for cell in table.get_row_at(index)]
+        for index in range(table.row_count)
+    ]
+
+
+def _slot_rows(screen: LoadMapScreen) -> list[list[str]]:
+    table = screen.query_one("#slot-table", DataTable)
     return [
         [str(cell) for cell in table.get_row_at(index)]
         for index in range(table.row_count)
@@ -92,10 +101,14 @@ class TestLoadMapScreenRows:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
-            assert rows == [
-                ["1", "Quartz Pot", "—", "free", "Alpha Slot"],
-                ["2", "Moss Lantern", "—", "free", "Beta Slot"],
+            assert _source_rows(screen) == [
+                ["1", "Quartz Pot", "—", "free"],
+                ["2", "Moss Lantern", "—", "free"],
+            ]
+            # The snapshot names moved to the destination pane.
+            assert _slot_rows(screen)[:2] == [
+                ["1", "Alpha Slot"],
+                ["2", "Beta Slot"],
             ]
 
     async def test_an_unsnapshotted_slot_shows_unknown(self) -> None:
@@ -105,8 +118,7 @@ class TestLoadMapScreenRows:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
-            assert rows[0][4] == "unknown"
+            assert _slot_rows(screen)[0] == ["1", "unknown"]
 
 
 class TestLoadMapScreenAssignment:
@@ -121,7 +133,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
+            rows = _source_rows(screen)
             assert rows[0][2] == "1"
             assert rows[1][2] == "2"
             assert rows[0][3] == "write"
@@ -140,7 +152,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            assert _rows(screen)[0][2] == "5"
+            assert _source_rows(screen)[0][2] == "5"
             assert screen.mapping() == ((0, 5),)
 
     async def test_an_out_of_range_number_keeps_the_old_target(self) -> None:
@@ -156,7 +168,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
+            rows = _source_rows(screen)
             assert rows[0][2] == "1"
             assert "1-128" in _status(screen)
 
@@ -172,7 +184,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            assert _rows(screen)[0][2] == "5"
+            assert _source_rows(screen)[0][2] == "5"
             assert screen.mapping() == ((0, 5),)
 
     async def test_a_non_number_keeps_the_old_target_and_says_why(self) -> None:
@@ -186,7 +198,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            assert _rows(screen)[0][2] == "1"
+            assert _source_rows(screen)[0][2] == "1"
             assert "not a number" in _status(screen)
             assert screen.mapping() == ((0, 1),)
 
@@ -203,7 +215,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            assert _rows(screen)[0][2] == "1"
+            assert _source_rows(screen)[0][2] == "1"
 
     async def test_u_clears_the_cursor_row(self) -> None:
         items = [_item(), _item(name="Moss Lantern", seed=2)]
@@ -215,7 +227,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
+            rows = _source_rows(screen)
             assert rows[0][2] == "—"
             assert screen.mapping() == ()
 
@@ -274,7 +286,7 @@ class TestLoadMapScreenAssignment:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            assert _rows(screen)[1][2] == "1"
+            assert _source_rows(screen)[1][2] == "1"
             await pilot.press("ctrl+s")
             await pilot.pause()
             # Still open, and told the slot is used twice.
@@ -329,7 +341,7 @@ class TestLoadMapScreenPlannerStates:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
+            rows = _source_rows(screen)
             assert rows[0][3] == "identical"
             assert screen.plan().writing == ()
 
@@ -341,7 +353,8 @@ class TestLoadMapScreenPlannerStates:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            assert _rows(screen) == [["1", "Quartz Pot", "2", "identical", "Beta Slot"]]
+            assert _source_rows(screen) == [["1", "Quartz Pot", "2", "identical"]]
+            assert _slot_rows(screen)[1] == ["2", "Beta Slot"]
             assert screen.mapping() == ((0, 2),)
 
     async def test_a_patch_aimed_at_r_user_shows_refused_with_reason(self) -> None:
@@ -353,7 +366,7 @@ class TestLoadMapScreenPlannerStates:
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LoadMapScreen)
-            rows = _rows(screen)
+            rows = _source_rows(screen)
             # The short state word in the cell; its reason under the table.
             assert rows[0][3] == "refused"
             assert "rhythm" in _status(screen)
@@ -361,6 +374,288 @@ class TestLoadMapScreenPlannerStates:
             await pilot.pause()
             assert app.result == "not answered"
             assert "cannot use" in _status(screen)
+
+
+class TestLoadMapScreenPanes:
+    async def test_both_panes_exist_with_their_columns_and_row_counts(self) -> None:
+        items = [_item(name="Quartz Pot"), _item(name="Moss Lantern", seed=2)]
+        snapshot = Snapshot(names={1: "Alpha Slot", 2: "Beta Slot"})
+        app = _App(LoadMapScreen(items, "USER", snapshot))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            slots = screen.query_one("#slot-table", DataTable)
+            assert [str(column.label) for column in source.columns.values()] == [
+                "#",
+                "name",
+                "target",
+                "state",
+            ]
+            assert [str(column.label) for column in slots.columns.values()] == [
+                "#",
+                "current program",
+            ]
+            assert source.row_count == 2
+            assert slots.row_count == 128
+            assert str(source.border_title) == "source"
+            assert str(slots.border_title) == "destination: USER"
+            assert _slot_rows(screen)[127] == ["128", "unknown"]
+            legend = str(screen.query_one("#map-legend", Static).render())
+            assert "tab switch pane" in legend
+            assert "enter (destination pane) this slot" in legend
+
+    async def test_the_r_user_destination_pane_has_four_rows(self) -> None:
+        app = _App(LoadMapScreen([_item(kind="rhythm")], "R-USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            slots = screen.query_one("#slot-table", DataTable)
+            assert slots.row_count == 4
+            assert _slot_rows(screen) == [
+                ["1", "unknown"],
+                ["2", "unknown"],
+                ["3", "unknown"],
+                ["4", "unknown"],
+            ]
+
+    async def test_tab_moves_focus_between_the_panes(self) -> None:
+        app = _App(LoadMapScreen([_item()], "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            slots = screen.query_one("#slot-table", DataTable)
+            assert source.has_focus
+            await pilot.press("tab")
+            await pilot.pause()
+            assert slots.has_focus
+            assert not source.has_focus
+            await pilot.press("shift+tab")
+            await pilot.pause()
+            assert source.has_focus
+            assert not slots.has_focus
+
+    async def test_space_assigns_the_lowest_free_slot_from_either_pane(self) -> None:
+        app = _App(LoadMapScreen([_item()], "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("tab")
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            assert screen.mapping() == ((0, 1),)
+            # `u` likewise acts on the highlighted source row.
+            await pilot.press("u")
+            await pilot.pause()
+            assert screen.mapping() == ()
+
+    async def test_left_moves_do_not_move_right_unless_the_row_has_a_target(
+        self,
+    ) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            slots = screen.query_one("#slot-table", DataTable)
+            await pilot.press("space")  # row 1 -> slot 1
+            await pilot.press("down")  # row 2 is unassigned: right stays
+            await pilot.pause()
+            assert source.cursor_row == 1
+            assert slots.cursor_row == 0
+            await pilot.press("space")  # row 2 -> slot 2: right follows
+            await pilot.pause()
+            assert slots.cursor_row == 1
+            await pilot.press("up")  # row 1 -> slot 1: right follows back
+            await pilot.pause()
+            assert slots.cursor_row == 0
+            await pilot.press("down")  # row 2 -> slot 2 again
+            await pilot.pause()
+            assert slots.cursor_row == 1
+            assert screen.mapping() == ((0, 1), (1, 2))
+
+    async def test_space_moves_the_right_cursor_to_the_assigned_slot(self) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            slots = screen.query_one("#slot-table", DataTable)
+            await pilot.press("5", "enter")  # row 1 -> slot 5
+            await pilot.pause()
+            assert slots.cursor_row == 4
+            await pilot.press("down")  # row 2 unassigned: right stays at 5
+            await pilot.pause()
+            assert slots.cursor_row == 4
+            await pilot.press("space")  # row 2 -> lowest free slot, 1
+            await pilot.pause()
+            assert slots.cursor_row == 0
+            assert screen.mapping() == ((0, 5), (1, 1))
+
+    async def test_moving_to_an_assigned_row_changes_no_assignment(self) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            slots = screen.query_one("#slot-table", DataTable)
+            await pilot.press("A")
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.pause()
+            assert slots.cursor_row == 1
+            await pilot.press("up")
+            await pilot.pause()
+            assert slots.cursor_row == 0
+            assert screen.mapping() == ((0, 1), (1, 2))
+
+    async def test_enter_in_the_right_pane_assigns_the_highlighted_slot(
+        self,
+    ) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            slots = screen.query_one("#slot-table", DataTable)
+            await pilot.press("tab")
+            await pilot.pause()
+            await pilot.press("down", "down")  # destination row: slot 3
+            await pilot.pause()
+            assert slots.cursor_row == 2
+            await pilot.press("enter")
+            await pilot.pause()
+            assert screen.mapping() == ((0, 3),)
+            assert _source_rows(screen)[0][2] == "3"
+            # Navigating the right pane moved neither the source
+            # cursor nor any assignment beyond the one entered.
+            assert source.cursor_row == 0
+
+    async def test_enter_in_the_right_pane_refuses_a_held_slot_naming_its_row(
+        self,
+    ) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            await pilot.press("space")  # row 1 -> slot 1
+            await pilot.press("down")  # row 2 highlighted; right stays at 1
+            await pilot.press("tab")
+            await pilot.pause()
+            await pilot.press("enter")  # row 2 -> slot 1 is held by row 1
+            await pilot.pause()
+            assert screen.mapping() == ((0, 1),)
+            status = _status(screen)
+            assert "slot 1" in status
+            assert "row 1" in status
+            assert "Quartz Pot" in status
+            # Unassign the holder first, then the same enter works.
+            await pilot.press("shift+tab")
+            await pilot.press("up")
+            await pilot.press("u")
+            await pilot.press("down")
+            await pilot.press("tab")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert screen.mapping() == ((1, 1),)
+
+    async def test_enter_in_the_left_pane_with_no_entry_does_nothing(self) -> None:
+        app = _App(LoadMapScreen([_item()], "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            assert screen.mapping() == ()
+
+    async def test_right_pane_navigation_alone_changes_nothing(self) -> None:
+        items = [_item(), _item(name="Moss Lantern", seed=2)]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("tab")
+            await pilot.press("down", "down", "down")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            assert source.cursor_row == 0
+            assert screen.mapping() == ()
+
+    async def test_a_mapped_slot_number_is_bold_with_no_extra_column(self) -> None:
+        app = _App(LoadMapScreen([_item()], "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            slots = screen.query_one("#slot-table", DataTable)
+            assert len(slots.columns) == 2
+            mapped_cell = slots.get_row_at(0)[0]
+            assert str(mapped_cell) == "1"
+            assert "bold" in str(getattr(mapped_cell, "style", ""))
+            assert not hasattr(slots.get_row_at(1)[0], "style")
+
+
+class TestLoadMapScreenScale:
+    async def test_3000_sources_scroll_and_assign_all_in_one_pass(self) -> None:
+        body = fx.record_for("patch", name="Quartz Pot", seed=1)
+        items = [
+            SourceItem(kind="patch", body=body, name=f"Invented Source {index + 1}")
+            for index in range(3000)
+        ]
+        app = _App(LoadMapScreen(items, "USER", Snapshot()))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, LoadMapScreen)
+            source = screen.query_one("#source-table", DataTable)
+            slots = screen.query_one("#slot-table", DataTable)
+            assert source.row_count == 3000
+            assert slots.row_count == 128
+            await pilot.press("end")
+            await pilot.pause()
+            assert source.cursor_row == 2999
+            assert 0 <= slots.cursor_row < 128
+            started = time.monotonic()
+            await pilot.press("A")
+            await pilot.pause()
+            elapsed = time.monotonic() - started
+            # Generous bound: a rebuild-per-row (or a clear per
+            # assignment) over 3000 rows would not finish in this.
+            assert elapsed < 5.0, f"A over 3000 rows took {elapsed:.2f}s"
+            assert screen.mapping() == tuple((index, index + 1) for index in range(128))
+            assert [str(cell) for cell in source.get_row_at(0)] == [
+                "1",
+                "Invented Source 1",
+                "1",
+                "write",
+            ]
+            assert str(source.get_row_at(127)[2]) == "128"
+            assert str(source.get_row_at(128)[2]) == "—"
+            assert str(source.get_row_at(128)[3]) == "free"
+            assert str(source.get_row_at(2999)[2]) == "—"
+            status = _status(screen)
+            assert "no free slot in 1-128" in status
+            assert "2872 remaining" in status
+            assert 0 <= slots.cursor_row < 128
 
 
 class TestLoadFenceScreen:

@@ -37,15 +37,16 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from rich.markup import escape as markup_escape
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Vertical
+from textual.containers import Horizontal, Vertical
 from textual.events import Key
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Static
 
 from xv import banks, restore
-from xv.importplan import LoadPlan, Snapshot, SourceItem, plan_map
+from xv.importplan import LoadPlan, Snapshot, SourceItem, Step, plan_map
 
 __all__ = ["LoadFenceScreen", "LoadMapScreen", "MappingChoice"]
 
@@ -61,40 +62,76 @@ class MappingChoice:
 class LoadMapScreen(ModalScreen[MappingChoice | None]):
     """Map source records onto destination slots in one of the user banks.
 
-    One row per source record, in source order: ``#``, ``name``,
-    ``target`` (the assigned slot, or an em dash when unassigned),
-    ``state`` and ``target now`` (the current name from the snapshot, or
-    ``unknown`` when the snapshot has none). The state and target-now
-    columns come from :meth:`plan`, recomputed whenever the assignment
-    changes, so the screen and the planner can never disagree. A planner
-    refusal shows ``refused`` in the state cell and its reason in the
-    status line under the table.
+    This screen sends nothing: it only builds the assignment the caller
+    then fences and writes. It is laid out as two independently
+    scrollable panes side by side, because a source selection can run
+    to several thousand records and, in a single table, scrolling down
+    the source rows took the destination slots out of sight -- exactly
+    the slots whose current contents the user must see before deciding
+    where a record goes.
 
-    The keys: ``space`` assigns the cursor row to the lowest free slot,
-    typed digits then ``enter`` set the cursor row's slot,
-    ``u`` unassigns the cursor row, ``A`` assigns every unassigned row
-    in source order, ``ctrl+s`` accepts when every row is assigned, no
-    slot is used twice and the plan has no refusal.
+    The left (source) pane has one row per source record, in source
+    order: ``#``, ``name``, ``target`` (the assigned slot, or an em
+    dash when unassigned) and ``state``. The right (destination) pane
+    has one row per slot in the destination bank (1..capacity):
+    ``#`` and ``current program`` (the snapshot's name for that slot,
+    or ``unknown`` when the snapshot has none). The state column comes
+    from :meth:`plan`, recomputed whenever the assignment changes, so
+    the screen and the planner can never disagree. A planner refusal
+    shows ``refused`` in the state cell and its reason in the status
+    line under the panes. A mapped destination slot is marked by
+    bolding its ``#`` cell -- no extra column is spent on it.
+
+    ``tab`` / ``shift+tab`` switch focus between the panes; the arrow
+    keys move only the focused pane's cursor. Whenever the source
+    cursor moves onto a row that has an assigned target, the
+    destination pane's cursor (and scroll) follows it to that slot
+    without stealing focus, so the slot about to be overwritten stays
+    in sight; an unassigned source row leaves the destination pane
+    where it is. Moving a cursor changes no assignment.
+
+    The keys, in either pane: ``space`` assigns the highlighted source
+    row to the lowest free slot, ``enter`` in the destination pane
+    assigns it to the highlighted destination slot, typed digits then
+    ``enter`` set the highlighted source row's slot,
+    ``u`` unassigns the highlighted source row, ``A`` assigns every
+    unassigned row in source order, ``ctrl+s`` accepts when every row
+    is assigned, no slot is used twice and the plan has no refusal.
     """
 
     DEFAULT_CSS = """
     LoadMapScreen { align: center middle; }
     LoadMapScreen > Vertical {
-        width: 88; height: 80%; border: thick $accent;
+        width: 96; height: 80%; border: thick $accent;
         background: $surface; padding: 1 2;
     }
-    LoadMapScreen DataTable { height: 1fr; }
+    LoadMapScreen #map-panes { height: 1fr; width: 100%; }
+    LoadMapScreen #source-table {
+        width: 60%; height: 1fr; border: solid #7a7a7a;
+    }
+    LoadMapScreen #slot-table {
+        width: 40%; height: 1fr; border: solid #7a7a7a;
+    }
+    LoadMapScreen #source-table:focus { border: solid $accent; }
+    LoadMapScreen #slot-table:focus { border: solid $accent; }
     LoadMapScreen .hint { color: $text-muted; }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Cancel"),
         Binding("q", "cancel", "Cancel"),
+        Binding("tab", "switch_pane", "Switch pane"),
+        Binding("shift+tab", "switch_pane", "Switch pane"),
+        # Priority, like `enter`: a DataTable's own home/end only
+        # scrolls its viewport, but here they must move the focused
+        # pane's cursor to its first / last row.
+        Binding("home", "cursor_home", "First row", priority=True),
+        Binding("end", "cursor_end", "Last row", priority=True),
         Binding("space", "assign", "Assign"),
         Binding("u", "unassign", "Unassign"),
         Binding("A", "assign_all", "All"),
         Binding("ctrl+s", "accept", "Import"),
-        # `enter` is committed by the mapping screen even while the
+        # `enter` is committed by the mapping screen even while a
         # DataTable is focused: the table would otherwise select a row.
         Binding("enter", "commit_target", "Commit", priority=True),
     ] + [
@@ -134,6 +171,13 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         #: forcing it to stay (see `_render_status`).
         self._message: str = ""
         self._forced: bool = False
+        #: What each source row's target/state cells last showed, so a
+        #: change refreshes only the cells that actually changed (the
+        #: source can number several thousand rows; capacity is small).
+        self._source_cache: list[tuple[str, str] | None] = [None] * len(self._items)
+        #: Whether each destination slot's ``#`` cell last showed as
+        #: mapped (bold), by slot, 1-based position ``slot - 1``.
+        self._slot_mapped_cache: list[bool | None] = [None] * self._capacity()
 
     # --- the planner-facing API ------------------------------------------
 
@@ -152,63 +196,121 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="map-outer"):
             yield Static(f"Load into {self._bank_id}", id="map-title")
-            yield DataTable(id="map-table", cursor_type="row", zebra_stripes=True)
+            with Horizontal(id="map-panes"):
+                yield DataTable(
+                    id="source-table", cursor_type="row", zebra_stripes=True
+                )
+                yield DataTable(id="slot-table", cursor_type="row", zebra_stripes=True)
             yield Static("", id="map-status")
             yield Static(
-                "[dim]space assign · type a slot number, then enter · "
+                "[dim]tab switch pane · space next free slot · "
+                "enter (destination pane) this slot · "
+                "type a slot number, then enter · "
                 "u unassign · A assign all · ctrl+s accept · esc/q cancel[/dim]",
                 classes="hint",
                 id="map-legend",
             )
 
     def on_mount(self) -> None:
-        table = self.query_one("#map-table", DataTable)
-        for label in ("#", "name", "target", "state", "target now"):
-            table.add_column(label)
-        self._fill()
-        table.focus()
+        source = self.query_one("#source-table", DataTable)
+        slots = self.query_one("#slot-table", DataTable)
+        source.border_title = "source"
+        slots.border_title = f"destination: {self._bank_id}"
+        for label, key in (
+            ("#", "num"),
+            ("name", "name"),
+            ("target", "target"),
+            ("state", "state"),
+        ):
+            source.add_column(label, key=key)
+        for label, key in (("#", "num"), ("current program", "current")):
+            slots.add_column(label, key=key)
+        plan = self.plan()
+        self._fill_source(plan)
+        self._fill_slots()
+        self._render_status(plan)
+        source.focus()
 
     # --- rows -------------------------------------------------------------
 
-    def _rows(self) -> list[list[str]]:
-        plan = self.plan()
-        by_index = {step.index: step for step in plan.steps}
-        rows: list[list[str]] = []
-        for index, item in enumerate(self._items):
-            assigned = index in self._assignment
-            target = str(self._assignment[index]) if assigned else "—"
-            if not assigned:
-                state = "free"
-            else:
-                step = by_index.get(index)
-                # "write" | "identical" | "refused": the short state word in
-                # the cell; its reason (when refused) is under the table.
-                state = "free" if step is None else step.state
-            # What the target slot currently holds; an unassigned row
-            # shows what its default slot (its position in source order)
-            # holds, so the snapshot's names are still visible.
-            slot = self._assignment[index] if assigned else index + 1
-            now = self._snapshot.names.get(slot, "unknown")
-            rows.append(
-                [
-                    str(index + 1),
-                    markup_escape(item.name),
-                    target,
-                    state,
-                    markup_escape(now),
-                ]
-            )
-        return rows
+    def _source_cells(self, index: int, by_index: dict[int, Step]) -> tuple[str, str]:
+        """One source row's (target, state) cells for the data model."""
+        assigned = index in self._assignment
+        target = str(self._assignment[index]) if assigned else "—"
+        if not assigned:
+            return target, "free"
+        step = by_index.get(index)
+        # "write" | "identical" | "refused": the short state word in
+        # the cell; its reason (when refused) is under the panes.
+        return target, ("free" if step is None else step.state)
 
-    def _fill(self) -> None:
-        table = self.query_one("#map-table", DataTable)
-        where = table.cursor_row if table.row_count else None
-        table.clear()
-        for row in self._rows():
-            table.add_row(*row)
-        if where is not None and where < table.row_count:
-            table.move_cursor(row=where)
-        self._render_status()
+    def _fill_source(self, plan: LoadPlan) -> None:
+        """Populate the source pane once; row keys are the source index."""
+        table = self.query_one("#source-table", DataTable)
+        by_index = {step.index: step for step in plan.steps}
+        for index, item in enumerate(self._items):
+            target, state = self._source_cells(index, by_index)
+            self._source_cache[index] = (target, state)
+            table.add_row(
+                str(index + 1),
+                markup_escape(item.name),
+                target,
+                state,
+                key=str(index),
+            )
+
+    def _slot_number_cell(self, slot: int, mapped: bool) -> str | Text:
+        """A destination row's ``#`` cell: bold when a source row maps there."""
+        cell: str | Text = Text(str(slot), style="bold") if mapped else str(slot)
+        return cell
+
+    def _fill_slots(self) -> None:
+        """Populate the destination pane once; row keys are the slot number."""
+        table = self.query_one("#slot-table", DataTable)
+        mapped_slots = set(self._assignment.values())
+        for slot in range(1, self._capacity() + 1):
+            mapped = slot in mapped_slots
+            self._slot_mapped_cache[slot - 1] = mapped
+            now = self._snapshot.names.get(slot, "unknown")
+            table.add_row(
+                self._slot_number_cell(slot, mapped),
+                markup_escape(now),
+                key=str(slot),
+            )
+
+    def _refresh(self, plan: LoadPlan | None = None) -> None:
+        """Recompute the plan once and patch only the cells that changed.
+
+        Neither table is cleared or rebuilt: with several thousand
+        source rows, a change touches the rows whose target/state
+        actually moved (at most the small destination capacity of
+        them), plus the bolding of the affected destination ``#``
+        cells. Row and column keys are stable, so ``update_cell``
+        addresses them directly.
+        """
+        if plan is None:
+            plan = self.plan()
+        source = self.query_one("#source-table", DataTable)
+        by_index = {step.index: step for step in plan.steps}
+        for index in range(len(self._items)):
+            target, state = self._source_cells(index, by_index)
+            cached = self._source_cache[index]
+            if cached is not None:
+                if cached[0] != target:
+                    source.update_cell(str(index), "target", target)
+                if cached[1] != state:
+                    source.update_cell(str(index), "state", state)
+            self._source_cache[index] = (target, state)
+        slots = self.query_one("#slot-table", DataTable)
+        mapped_slots = set(self._assignment.values())
+        for slot in range(1, self._capacity() + 1):
+            mapped = slot in mapped_slots
+            if self._slot_mapped_cache[slot - 1] != mapped:
+                slots.update_cell(
+                    str(slot), "num", self._slot_number_cell(slot, mapped)
+                )
+                self._slot_mapped_cache[slot - 1] = mapped
+        self._render_status(plan)
 
     # --- keys -------------------------------------------------------------
 
@@ -227,17 +329,44 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
             self._say(f"target {self._entry}")
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        # Digits typed are for the row they were typed on; moving the
-        # cursor discards them (and changes no assignment).
-        if event.data_table.id == "map-table":
-            self._entry = ""
+        # Digits typed are for the row they were typed on; moving
+        # either cursor discards them (and changes no assignment).
+        self._entry = ""
+        if event.data_table.id == "source-table":
+            # Keep the assigned destination slot in sight in the right
+            # pane, without stealing focus from the source pane. An
+            # unassigned row leaves the destination pane where it is.
+            index = self._cursor_index()
+            if index is not None:
+                self._follow_source(index)
 
     def _cursor_index(self) -> int | None:
-        table = self.query_one("#map-table", DataTable)
+        table = self.query_one("#source-table", DataTable)
         row = table.cursor_row
         if 0 <= row < len(self._items):
             return row
         return None
+
+    def _slot_cursor(self) -> int | None:
+        """The destination pane's highlighted slot (1-based), or None."""
+        table = self.query_one("#slot-table", DataTable)
+        row = table.cursor_row
+        if 0 <= row < self._capacity():
+            return row + 1
+        return None
+
+    def _slot_focused(self) -> bool:
+        return self.query_one("#slot-table", DataTable).has_focus
+
+    def _follow_source(self, index: int) -> None:
+        """Move the destination cursor to ``index``'s slot, if it has one."""
+        slot = self._assignment.get(index)
+        if slot is None or not 1 <= slot <= self._capacity():
+            return
+        table = self.query_one("#slot-table", DataTable)
+        if table.row_count == 0:
+            return
+        table.move_cursor(row=slot - 1)
 
     def _capacity(self) -> int:
         return banks.bank(self._bank_id).count
@@ -251,13 +380,39 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
     def _assign(self, index: int, slot: int) -> None:
         self._assignment[index] = slot
         self._entry = ""
-        self._fill()
-        self._say(f"row {index + 1} -> slot {slot}")
+        plan = self.plan()
+        self._refresh(plan)
+        self._follow_source(index)
+        self._say(f"row {index + 1} -> slot {slot}", plan=plan)
 
     # --- action_ methods ----------------------------------------------------
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+    def action_switch_pane(self) -> None:
+        """Move focus to the other pane (``tab`` / ``shift+tab``)."""
+        if self._slot_focused():
+            self.query_one("#source-table", DataTable).focus()
+        else:
+            self.query_one("#slot-table", DataTable).focus()
+
+    def _focused_table(self) -> DataTable:
+        if self._slot_focused():
+            return self.query_one("#slot-table", DataTable)
+        return self.query_one("#source-table", DataTable)
+
+    def action_cursor_home(self) -> None:
+        """Move the focused pane's cursor to its first row."""
+        table = self._focused_table()
+        if table.row_count:
+            table.move_cursor(row=0)
+
+    def action_cursor_end(self) -> None:
+        """Move the focused pane's cursor to its last row."""
+        table = self._focused_table()
+        if table.row_count:
+            table.move_cursor(row=table.row_count - 1)
 
     def action_type_digit(self, digit: str) -> None:
         """A typed digit, held until `enter` commits the number."""
@@ -285,37 +440,44 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         self._entry = ""
         if index in self._assignment:
             del self._assignment[index]
-            self._fill()
-            self._say(f"unassigned row {index + 1}")
+            plan = self.plan()
+            self._refresh(plan)
+            self._say(f"unassigned row {index + 1}", plan=plan)
         else:
             self._say(f"row {index + 1} is not assigned")
 
     def action_assign_all(self) -> None:
         self._entry = ""
+        # One pass over the source rows, handing out the free slots in
+        # order (capacity is small, the source may be thousands): rows
+        # past the last free slot simply stay unassigned.
         used = set(self._assignment.values())
+        free_slots = [
+            slot for slot in range(1, self._capacity() + 1) if slot not in used
+        ]
         assigned = 0
         for index in range(len(self._items)):
             if index in self._assignment:
                 continue
-            slot = self._lowest_free(used)
-            if slot is None:
+            if assigned >= len(free_slots):
                 break
-            self._assignment[index] = slot
-            used.add(slot)
+            self._assignment[index] = free_slots[assigned]
             assigned += 1
         if assigned == 0:
             self._say(f"no free destination slot in 1-{self._capacity()}", refused=True)
             return
-        self._fill()
+        plan = self.plan()
+        self._refresh(plan)
         remaining = len(self._items) - len(self._assignment)
         if remaining:
             self._say(
                 f"assigned {assigned} record(s); no free slot in "
                 f"1-{self._capacity()} for the {remaining} remaining",
                 refused=True,
+                plan=plan,
             )
         else:
-            self._say(f"assigned {assigned} record(s) to free slots")
+            self._say(f"assigned {assigned} record(s) to free slots", plan=plan)
 
     def action_accept(self) -> None:
         problems = self._accept_problems()
@@ -329,9 +491,15 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
 
     def action_commit_target(self) -> None:
         # The entry is spent either way: a refused number must not poison
-        # the next one typed.
+        # the next one typed. A pending entry commits as a typed slot
+        # number in either pane; with none pending, `enter` in the
+        # destination pane assigns the highlighted source row to the
+        # highlighted destination slot, and in the source pane it does
+        # nothing (as before).
         entry, self._entry = self._entry, ""
         if not entry:
+            if self._slot_focused():
+                self._assign_to_highlighted_slot()
             return
         index = self._cursor_index()
         if index is None:
@@ -345,6 +513,36 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
         capacity = self._capacity()
         if not 1 <= slot <= capacity:
             self._say(f"target must be 1-{capacity}, not {slot}", refused=True)
+            return
+        self._assign(index, slot)
+
+    def _assign_to_highlighted_slot(self) -> None:
+        """`enter` in the destination pane: this slot, for the source row.
+
+        A slot held by a different row is refused, naming that row:
+        the assignment is never silently stolen; the holder is
+        unassigned first with `u`.
+        """
+        index = self._cursor_index()
+        if index is None:
+            self._say("no source record selected", refused=True)
+            return
+        slot = self._slot_cursor()
+        if slot is None:
+            self._say("no destination slot selected", refused=True)
+            return
+        holders = sorted(
+            other
+            for other, held in self._assignment.items()
+            if held == slot and other != index
+        )
+        if holders:
+            holder = holders[0]
+            self._say(
+                f"slot {slot} is assigned to row {holder + 1} "
+                f"({self._items[holder].name}); unassign it first with u",
+                refused=True,
+            )
             return
         self._assign(index, slot)
 
@@ -370,24 +568,29 @@ class LoadMapScreen(ModalScreen[MappingChoice | None]):
 
     # --- messages -----------------------------------------------------------
 
-    def _render_status(self) -> None:
-        """The status line under the table.
+    def _render_status(self, plan: LoadPlan | None = None) -> None:
+        """The status line under the panes.
 
         A planner refusal always shows its reason here, unless the last
         thing said was a refusal forcing its own wording (the accept
         refusal names a duplicated slot the planner's reason only implies).
+        ``plan`` reuses the one recomputation a change already made.
         """
-        refused = self.plan().refused
+        if plan is None:
+            plan = self.plan()
+        refused = plan.refused
         if refused and not self._forced:
             text = "; ".join(f"row {step.index + 1}: {step.reason}" for step in refused)
         else:
             text = self._message
         self.query_one("#map-status", Static).update(markup_escape(text))
 
-    def _say(self, message: str, *, refused: bool = False) -> None:
+    def _say(
+        self, message: str, *, refused: bool = False, plan: LoadPlan | None = None
+    ) -> None:
         self._message = message
         self._forced = refused
-        self._render_status()
+        self._render_status(plan)
         if refused:
             notify = getattr(self.app, "notify_status", None)
             if callable(notify):

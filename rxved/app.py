@@ -50,11 +50,14 @@ import contextlib
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from rich.markup import escape as markup_escape
 from rich.text import Text
 
 from textual import work
@@ -71,6 +74,7 @@ from vinsynlib.ui.work import QUIET_BRIDGE_ERRORS
 from xv import banks
 from xv import catalog as cat
 from xv import syxdb as libdb
+from xv.importplan import Snapshot, SourceItem, plan_map
 from xv.params import INITIALISING_SOUND_MODES, SOUND_MODES
 from xv.config import UNSET, load_ui_state, save_ui_state
 from xv.config import settings as _xv_settings
@@ -80,6 +84,7 @@ from rxved import livenames
 from rxved.favorites import rating_cell
 from rxved.library_capture import CaptureProgressScreen
 from rxved.library_preview import PreviewGate, XvLibraryPreviewer
+from rxved.loadui import LoadFenceScreen, LoadMapScreen, MappingChoice
 from rxved.scan import ScanOfferScreen, ScanScreen
 from rxved.syxdblib import SlotNote, StagedCaptureSource
 from rxved.syxdbui import XvLibraryScreen, jv_rows
@@ -3473,6 +3478,1105 @@ class RxvedApp(App):
             f"; WARNING: edit buffer NOT restored: {outcome.restore_detail}",
             True,
         )
+
+    # --- library load: mapping, fence, backup, write ----------------------
+    #
+    # The order is stated once here and again in the worker, because it is
+    # the safety property of the whole flow: the destination bank is read
+    # silently first, so the mapping and the fence can name what a load
+    # would overwrite; then arm-and-fire, then the worker takes the backup
+    # and writes. The fence is the user's consent to the write, the
+    # worker's first act is the backup, and nothing is written if it fails.
+
+    def request_library_load(self, screen: XvLibraryScreen) -> None:
+        """Open the load mapping for the rows on screen, or refuse plainly.
+
+        The gate is checked here so a locked load costs a message rather
+        than a screen; it is checked again after the mapping and again at
+        the fence, because a gate that moves in between is exactly what
+        an arm must not do. The items are built on the main thread by the
+        screen, whose store is main-thread-only.
+        """
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal_fn = getattr(screen, "preview_refusal", None)
+        refusal = (
+            refusal_fn()
+            if callable(refusal_fn)
+            else "no write gate: the application did not pass one"
+        )
+        if refusal is not None:
+            self._say_on(
+                screen,
+                "load: sending is not offered while the write gate is "
+                f"locked -- {refusal}; this screen has no write path "
+                "until the gate is armed (w)",
+                refused=True,
+            )
+            return
+        load_items = getattr(screen, "load_items", None)
+        if not callable(load_items):
+            self._say_on(
+                screen,
+                "load is not offered here: this screen has no write path "
+                "to hand the selection to",
+                refused=True,
+            )
+            return
+        items = tuple(load_items())
+        if not items:
+            self._say_on(
+                screen, "load: no records selected; nothing to load", refused=True
+            )
+            return
+        kinds = {item.kind for item in items}
+        if len(kinds) > 1:
+            self._say_on(
+                screen,
+                f"load: mixed record kinds ({', '.join(sorted(kinds))}) "
+                "selected; load one kind at a time -- patches into USER "
+                "or rhythm sets into R-USER",
+                refused=True,
+            )
+            return
+        guess_fn = getattr(screen, "load_bank_guess", None)
+        bank_id = guess_fn() if callable(guess_fn) else ""
+        if not bank_id:
+            self._say_on(
+                screen,
+                f"load: {', '.join(sorted(kinds))} record(s) cannot go "
+                "into a user bank; the destination banks are USER "
+                "(patch) and R-USER (rhythm)",
+                refused=True,
+            )
+            return
+        self._begin_library_load(screen, items, bank_id)
+
+    def request_library_load_file(self, screen: XvLibraryScreen, path: str) -> None:
+        """Open the load mapping for a picked file's patch/rhythm records.
+
+        The file is read on the main thread: it is not MIDI and not the
+        SQLite store, and refusing a file that holds nothing loadable is
+        a message here rather than a screen the user must back out of.
+        """
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal_fn = getattr(screen, "preview_refusal", None)
+        refusal = (
+            refusal_fn()
+            if callable(refusal_fn)
+            else "no write gate: the application did not pass one"
+        )
+        if refusal is not None:
+            self._say_on(
+                screen,
+                "load: sending is not offered while the write gate is "
+                f"locked -- {refusal}; this screen has no write path "
+                "until the gate is armed (w)",
+                refused=True,
+            )
+            return
+        # Imported here, not at module scope, for the reason the JV
+        # conversion path gives: importing this module in demo mode must
+        # not pull in xv.bridge and rtmidi.
+        from xv import importer
+
+        basename = os.path.basename(path)
+        try:
+            source = importer.read_import(path)
+        except (OSError, ValueError) as exc:
+            self._say_on(screen, f"load: cannot read {basename}: {exc}", refused=True)
+            return
+        records = [
+            record for record in source.records if record.kind in ("patch", "rhythm")
+        ]
+        if not records:
+            if source.records:
+                counts: Dict[str, int] = {}
+                for record in source.records:
+                    counts[record.kind] = counts.get(record.kind, 0) + 1
+                held = ", ".join(f"{counts[kind]} {kind}" for kind in sorted(counts))
+            elif source.jv_patches:
+                held = f"{len(source.jv_patches)} JV patch(es), not loadable directly"
+            elif source.issues:
+                held = source.issues[0].detail
+            else:
+                held = "no records at all"
+            self._say_on(
+                screen,
+                f"load: {basename} holds no patch or rhythm records -- "
+                f"it holds {held}; nothing loaded",
+                refused=True,
+            )
+            return
+        kinds = {record.kind for record in records}
+        if len(kinds) > 1:
+            self._say_on(
+                screen,
+                f"load: {basename} holds mixed record kinds "
+                f"({', '.join(sorted(kinds))}); load one kind at a time "
+                "-- patches into USER or rhythm sets into R-USER",
+                refused=True,
+            )
+            return
+        bank_id = "R-USER" if kinds == {"rhythm"} else "USER"
+        items = tuple(
+            SourceItem(
+                kind=record.kind,
+                body=bytes(record.body),
+                name=libdb.CODEC.name(record.body, record.kind).rstrip(),
+                source_label=record.area_label or source.format,
+                source_slot=record.slot,
+            )
+            for record in records
+        )
+        self._begin_library_load(screen, items, bank_id, path)
+
+    def _begin_library_load(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        bank_id: str,
+        path: Optional[str] = None,
+    ) -> None:
+        """Read the destination bank, then open the mapping over what it holds.
+
+        The mapping screen's ``target now`` column and the fence's
+        ``replaces`` lines are only honest over a real snapshot of the
+        destination bank, so that bank is read -- silently, by
+        information request, the way a library capture reads -- before
+        either screen opens. ``path`` is the picked file's path for a
+        file load, and ``None`` for rows picked in the library; the
+        read itself needs neither. A failed, cancelled or incomplete
+        read stops here (see :meth:`_finish_library_load_read`): a
+        fence that does not know what it overwrites must not open.
+        """
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        # Imported here, not at module scope, so importing this module
+        # in demo mode does not pull in xv.bridge and rtmidi.
+        from xv import capture
+
+        try:
+            selected = capture.selection([bank_id])
+        except (LookupError, ValueError) as exc:
+            self._say_on(screen, f"load: {exc}; nothing loaded", refused=True)
+            return
+        # Set on the main thread, for the reason every other sweep in
+        # this app says: a @work(thread=True) method returns at once and
+        # would set the flag on its own thread.
+        self._busy = True
+        progress = CaptureProgressScreen(f"reading {bank_id}", len(selected))
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._library_token = None
+            self._busy = False
+            raise
+        self.call_after_refresh(
+            self._start_library_load_read,
+            screen,
+            items,
+            bank_id,
+            selected,
+            progress,
+            token,
+        )
+
+    def _start_library_load_read(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        bank_id: str,
+        selected: Tuple[banks.Slot, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        if token is not self._library_token:
+            return
+        self._library_load_read_worker(
+            screen, items, bank_id, selected, progress, token
+        )
+
+    @work(thread=True)
+    def _library_load_read_worker(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        bank_id: str,
+        selected: Tuple[banks.Slot, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        """**MIDI only.** Read one user bank; the snapshot waits for the main thread.
+
+        ``xv.capture.capture`` takes ``_bridge_lock`` itself, per block
+        inside ``read_record``, so the lock is handed through rather
+        than held around the whole sweep. Nothing is selected and
+        nothing is written: this read exists only so the mapping and
+        the fence can name what a load would replace.
+        """
+        from xv import capture
+
+        outcome = None
+        failure: Optional[BaseException] = None
+        try:
+            outcome = capture.capture(
+                self.bridge,
+                selected,
+                cancel=progress.cancel,
+                closing=lambda: self._closing,
+                progress=lambda slot, done, total, fails, unatt: (
+                    self.call_from_thread(
+                        progress.update_progress,
+                        done,
+                        failures=fails,
+                        unattempted=unatt,
+                    )
+                ),
+                lock=self._bridge_lock,
+            )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        if failure is not None:
+            self.call_from_thread(
+                self._library_load_read_failed,
+                screen,
+                bank_id,
+                progress,
+                token,
+                str(failure) or failure.__class__.__name__,
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_library_load_read,
+                screen,
+                items,
+                bank_id,
+                progress,
+                outcome,
+                token,
+            )
+
+    def _library_load_read_failed(
+        self,
+        screen: XvLibraryScreen,
+        bank_id: str,
+        progress: CaptureProgressScreen,
+        token: object,
+        message: str,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        self._busy = False
+        self._say_on(
+            screen,
+            f"load: could not read {bank_id}: {message}; nothing loaded",
+            refused=True,
+        )
+
+    def _finish_library_load_read(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        bank_id: str,
+        progress: CaptureProgressScreen,
+        outcome: Any,
+        token: object,
+    ) -> None:
+        """Build the snapshot from a complete read, or stop without a mapping.
+
+        A partial snapshot is refused whole, naming how many slots
+        could not be read: opening the mapping over the slots that
+        happened to answer would show ``unknown`` for the rest and
+        dress that hole up as a fence that names what it overwrites.
+        """
+        if not self._retire_capture(progress, token):
+            return
+        self._busy = False
+        missing = outcome.planned - len(outcome.records)
+        if outcome.cancelled:
+            self._say_on(
+                screen,
+                f"load: reading {bank_id} cancelled after "
+                f"{outcome.attempted}/{outcome.planned} request(s); "
+                f"{missing} slot(s) could not be read; nothing loaded",
+                refused=True,
+            )
+            return
+        if outcome.failures or outcome.unattempted or missing:
+            self._say_on(
+                screen,
+                f"load: could not read {bank_id} completely: "
+                f"{len(outcome.failures)} failed, "
+                f"{len(outcome.unattempted)} unattempted "
+                f"({missing} slot(s) could not be read); "
+                f"mapping not opened and nothing loaded",
+                refused=True,
+            )
+            return
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        names: Dict[int, str] = {}
+        bodies: Dict[int, bytes] = {}
+        for captured in outcome.records:
+            names[captured.slot.number] = libdb.CODEC.name(
+                captured.body, captured.slot.kind
+            ).rstrip()
+            bodies[captured.slot.number] = bytes(captured.body)
+        snapshot = Snapshot(names=names, bodies=bodies)
+        self.push_screen(
+            LoadMapScreen(items, bank_id, snapshot),
+            lambda choice: self._library_load_chosen(screen, items, choice, snapshot),
+        )
+
+    def _library_load_chosen(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        choice: Optional[MappingChoice],
+        snapshot: Snapshot,
+    ) -> None:
+        """After the mapping: fresh gate check, progress, then the fence.
+
+        Arm-and-fire comes before the backup and the write (see the
+        section note above). The fence is planned over the same snapshot
+        the mapping screen showed, so its ``replaces`` lines name what
+        will be destroyed and an ``identical`` slot is already visible
+        before anything is written. The worker still re-plans over the
+        fresh backup snapshot before anything is sent -- and stops if
+        that re-plan would write a slot the fence did not show, or if a
+        slot it will write no longer holds the name and body the fence's
+        snapshot held for it.
+        """
+        if choice is None:
+            self._say_on(screen, "load cancelled; nothing sent", refused=False)
+            return
+        if self._library_screen is not screen:
+            self._say_on(screen, "this library is no longer the open one", refused=True)
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal = screen.preview_refusal()
+        if refusal is not None:
+            self._say_on(screen, f"load: {refusal}; nothing sent", refused=True)
+            return
+        try:
+            plan = plan_map(items, choice.bank_id, choice.pairs, snapshot)
+        except ValueError as exc:
+            self._say_on(screen, f"load: {exc}; nothing sent", refused=True)
+            return
+        if not plan.writing:
+            self._say_on(
+                screen,
+                "load: nothing to write -- no assigned slot needs a new "
+                "record; nothing sent",
+                refused=True,
+            )
+            return
+        # Prepare the backup path before ``_busy``, the token and the
+        # cancel registration are touched, so a failure here reports and
+        # returns with ``_busy`` untouched. Preparing the path does not
+        # create the (real) backup directory -- that happens only when
+        # the fence is fired, in :meth:`_library_load_fired` -- so merely
+        # opening the fence creates no folder. In an unnamed demo run
+        # the path is in a fresh temporary directory as well -- a path
+        # that does not exist yet, created the same way when the fence
+        # is fired, so cancelling the fence leaves no empty folder.
+        try:
+            backup_path = self._load_backup_path(choice.bank_id)
+        except Exception as exc:
+            self._say_on(
+                screen,
+                f"load: could not prepare a backup path: {exc}; nothing sent",
+                refused=True,
+            )
+            return
+        # Set on the main thread, for the reason every other sweep in
+        # this app says: a @work(thread=True) method returns at once and
+        # would set the flag on its own thread.
+        self._busy = True
+        # The count covers the backup reads and then the writes against
+        # the same ``planned``: the backup phase reports its own reads
+        # (every user-bank slot) first, and the write phase then reports
+        # its attempts against the number of planned writes. The title
+        # and hint say so, rather than calling the whole run a read.
+        progress = CaptureProgressScreen(
+            f"load {choice.bank_id}",
+            len(plan.steps),
+            title=f"Loading {choice.bank_id}",
+            hint="backup, then writes · esc/q cancel after this request",
+        )
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+            self.push_screen(
+                LoadFenceScreen(plan),
+                lambda fired: self._library_load_fired(
+                    screen,
+                    items,
+                    choice,
+                    progress,
+                    token,
+                    backup_path,
+                    fired,
+                    plan,
+                    snapshot,
+                ),
+            )
+        except Exception:
+            self._retire_capture(progress, token)
+            self._busy = False
+            raise
+
+    def _library_load_fired(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        choice: MappingChoice,
+        progress: CaptureProgressScreen,
+        token: object,
+        backup_path: str,
+        fired: Any,
+        confirmed_plan: Any = None,
+        confirmed_snapshot: Any = None,
+    ) -> None:
+        """The fence's answer: start the worker, or retire and say so."""
+        if token is not self._library_token:
+            return
+        if not fired:
+            retired = self._retire_capture(progress, token)
+            self._busy = False
+            if retired:
+                self._say_on(
+                    screen,
+                    "load cancelled at the fence; nothing written",
+                    refused=False,
+                )
+            return
+        if (
+            self._closing
+            or self._library_screen is not screen
+            or progress.cancel.is_set()
+        ):
+            retired = self._retire_capture(progress, token)
+            self._busy = False
+            if retired:
+                self._say_on(
+                    screen,
+                    "load: no longer active; nothing sent",
+                    refused=True,
+                )
+            return
+        refusal = screen.preview_refusal()
+        if refusal is not None:
+            retired = self._retire_capture(progress, token)
+            self._busy = False
+            if retired:
+                self._say_on(screen, f"load: {refusal}; nothing sent", refused=True)
+            return
+        # The load is confirmed, so now -- and only now -- create the
+        # backup directory the prepared path lives in. Opening the fence
+        # created nothing. A failure here retires the run and clears
+        # ``_busy`` like every other refusal in this method, because the
+        # token and cancel registration are already in place by now.
+        backup_directory = os.path.dirname(backup_path)
+        if backup_directory:
+            try:
+                os.makedirs(backup_directory, exist_ok=True)
+            except OSError as exc:
+                self._remove_empty_demo_load_dir(backup_path)
+                retired = self._retire_capture(progress, token)
+                self._busy = False
+                if retired:
+                    self._say_on(
+                        screen,
+                        f"load: could not prepare backup directory "
+                        f"{backup_directory}: {exc}; nothing written",
+                        refused=True,
+                    )
+                return
+        self.call_after_refresh(
+            self._start_library_load,
+            screen,
+            items,
+            choice,
+            progress,
+            token,
+            backup_path,
+            confirmed_plan,
+            confirmed_snapshot,
+        )
+
+    def _start_library_load(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        choice: MappingChoice,
+        progress: CaptureProgressScreen,
+        token: object,
+        backup_path: str,
+        confirmed_plan: Any = None,
+        confirmed_snapshot: Any = None,
+    ) -> None:
+        if token is not self._library_token:
+            self._remove_empty_demo_load_dir(backup_path)
+            return
+        self._library_load_worker(
+            screen,
+            items,
+            choice,
+            progress,
+            token,
+            choice.bank_id,
+            backup_path,
+            confirmed_plan,
+            confirmed_snapshot,
+        )
+
+    def _load_backup_path(self, bank_id: str) -> str:
+        """A fresh backup path; never reused.
+
+        Preparing the path does not create the backup directory -- in a
+        real run the directory is created only when the fence is fired
+        (see :meth:`_library_load_fired`), so opening the fence has no
+        such side effect. A demo run with no backup directory named is
+        the exception in one respect: its backup must never land in the
+        real backup folder looking like a real backup, so its directory
+        is a fresh temporary directory
+        (``rxved-demo-load-<random>`` under the system temporary
+        directory) -- named here but, like the real backup directory,
+        created only when the fence is fired, so cancelling the fence
+        leaves no empty folder behind. If the run is then stopped
+        before anything is written (the backup is refused), the empty
+        directory is removed again (see
+        :meth:`_remove_empty_demo_load_dir`). An explicitly named backup
+        directory is likewise honoured here even in demo, and the report
+        names an unnamed demo backup as one in a temporary directory.
+        """
+        if self._demo and self._backup_dir is None:
+            directory = os.path.join(
+                tempfile.gettempdir(), f"rxved-demo-load-{uuid.uuid4().hex}"
+            )
+        else:
+            directory = self.backup_dir()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(directory, f"rxved-user-banks-{stamp}.db")
+        counter = 1
+        while os.path.exists(path):
+            counter += 1
+            path = os.path.join(directory, f"rxved-user-banks-{stamp}-{counter}.db")
+        return path
+
+    def _remove_empty_demo_load_dir(self, backup_path: str) -> None:
+        """Remove an unnamed demo load's temporary directory iff it is empty.
+
+        Only the directory :meth:`_load_backup_path` names for an
+        unnamed demo run qualifies (``rxved-demo-load-*``), and
+        ``os.rmdir`` refuses a non-empty directory, so a backup that
+        was taken -- the file the report names -- always keeps its
+        folder. This runs when a load is stopped before anything is
+        written, as when the backup is refused, so the folder created
+        when the fence was fired is not left empty behind.
+        """
+        if not (self._demo and self._backup_dir is None):
+            return
+        directory = os.path.dirname(backup_path)
+        if not directory or not os.path.basename(directory).startswith(
+            "rxved-demo-load-"
+        ):
+            return
+        with contextlib.suppress(OSError):
+            os.rmdir(directory)
+
+    @work(thread=True)
+    def _library_load_worker(
+        self,
+        screen: XvLibraryScreen,
+        items: Tuple[SourceItem, ...],
+        choice: MappingChoice,
+        progress: CaptureProgressScreen,
+        token: object,
+        bank_id: str,
+        backup_path: str,
+        confirmed_plan: Any = None,
+        confirmed_snapshot: Any = None,
+    ) -> None:
+        """**MIDI only.** Backup first, then write; report on the main thread.
+
+        The order is the fence's: arm-and-fire already happened on the
+        main thread, before this worker existed. The silent read of the
+        destination bank before the mapping names what the fence
+        overwrites, but the backup file and the write still follow the
+        consent: this worker's first act is the backup, and if it is
+        refused nothing is written. The snapshot and the re-plan over
+        it are plain data built here; the screen and every store wait
+        on the main thread. The lock handed to both the backup and the
+        writer is the app's own bridge lock. For the backup it is
+        forwarded by ``backup_user_banks`` through ``xv.capture`` to
+        every ``read_record``, where the bridge takes it per block --
+        around each block's request -- so a shutdown can step in
+        between backup blocks (and reads) but never inside one. For
+        the writes the same lock is taken by the bridge per block,
+        around each block's send and its read-back, so a shutdown can
+        step in between blocks but never inside one, and
+        ``closing()`` is honoured between steps.
+        """
+        # Imported here, not at module scope, so importing this module
+        # in demo mode does not pull in xv.bridge and rtmidi.
+        from xv.userbackup import BackupRefused, backup_user_banks
+        from xv.userwrite import write
+
+        backup: Any = None
+        failure_message = ""
+        try:
+            backup = backup_user_banks(
+                self.bridge,
+                backup_path,
+                progress=lambda slot, done, total, fails, unatt: (
+                    self.call_from_thread(
+                        progress.update_progress,
+                        done,
+                        failures=fails,
+                        unattempted=unatt,
+                    )
+                ),
+                cancel=progress.cancel,
+                lock=self._bridge_lock,
+            )
+        except BackupRefused as exc:
+            failure_message = str(exc)
+        except _BRIDGE_ERRORS as exc:
+            failure_message = str(exc) or exc.__class__.__name__
+        if failure_message:
+            self.call_from_thread(
+                self._finish_library_load,
+                screen,
+                progress,
+                token,
+                None,
+                None,
+                backup_path,
+                failure_message,
+            )
+            return
+        names: Dict[int, str] = {}
+        bodies: Dict[int, bytes] = {}
+        for captured in backup.outcome.records:
+            slot = captured.slot
+            if slot.bank_id != bank_id:
+                continue
+            names[slot.number] = libdb.CODEC.name(captured.body, slot.kind).rstrip()
+            bodies[slot.number] = bytes(captured.body)
+        snapshot = Snapshot(names=names, bodies=bodies)
+        plan: Any = None
+        outcome: Any = None
+        # Slots whose write was started, in write order, from the
+        # writer's progress callback (called before each write). Only
+        # this worker touches the list; it exists so that a device
+        # error the writer lets propagate -- a plain ``ValueError`` or
+        # ``RuntimeError`` -- can still be reported as the partial write
+        # it is: every started slot before the last one completed, and
+        # the last one is the slot in flight.
+        started_slots: List[int] = []
+
+        def write_progress(
+            step: Any, attempted: int, planned: int, failures: int
+        ) -> None:
+            started_slots.append(step.slot)
+            self.call_from_thread(
+                progress.update_progress,
+                attempted,
+                failures=failures,
+                unattempted=max(0, planned - attempted),
+            )
+
+        try:
+            plan = plan_map(items, bank_id, choice.pairs, snapshot)
+            if confirmed_plan is not None:
+                confirmed_by_slot = {step.slot: step for step in confirmed_plan.writing}
+                confirmed_slots = set(confirmed_by_slot)
+                # The fence must name the record actually destroyed: for
+                # every slot this re-plan will write, the name and body
+                # the backup holds must still be the name and body the
+                # fence's snapshot held -- the confirmed step's
+                # ``replaces`` and the snapshot's names/bodies for the
+                # slot. A slot changed on the unit since that read would
+                # otherwise be destroyed under a name the user never
+                # saw confirmed -- stop before writing, naming the slot
+                # and both names (the finisher's message names the
+                # backup). This covers a slot that was ``identical`` at
+                # the fence too: it is the not-shown-a-write case below,
+                # said as the change it is.
+                confirmed_any_by_slot = {
+                    step.slot: step for step in confirmed_plan.steps
+                }
+                for fresh_step in plan.writing:
+                    slot = fresh_step.slot
+                    new_name = fresh_step.replaces
+                    new_body = snapshot.bodies.get(slot)
+                    if confirmed_snapshot is not None and (
+                        slot in confirmed_snapshot.bodies
+                        or slot in confirmed_snapshot.names
+                        or slot in confirmed_any_by_slot
+                    ):
+                        confirmed_step = confirmed_any_by_slot.get(slot)
+                        old_name = confirmed_snapshot.names.get(
+                            slot, confirmed_step.replaces if confirmed_step else ""
+                        )
+                        name_differs = new_name != old_name
+                        body_differs = confirmed_snapshot.bodies.get(slot) != new_body
+                    elif slot in confirmed_by_slot:
+                        old_name = confirmed_by_slot[slot].replaces
+                        name_differs = new_name != old_name
+                        body_differs = False
+                    else:
+                        continue
+                    if name_differs or body_differs:
+                        not_shown = (
+                            f" (re-plan after backup would write slot(s) "
+                            f"{slot:03d} that the fence did not show)"
+                            if slot not in confirmed_slots
+                            else ""
+                        )
+                        self.call_from_thread(
+                            self._finish_library_load,
+                            screen,
+                            progress,
+                            token,
+                            None,
+                            plan,
+                            backup_path,
+                            f"slot {slot:03d} changed on the unit "
+                            "since it was read: "
+                            f'"{markup_escape(old_name)}" -> '
+                            f'"{markup_escape(new_name)}"{not_shown}; '
+                            "nothing written",
+                        )
+                        return
+                fresh_slots = {step.slot for step in plan.writing}
+                if not fresh_slots.issubset(confirmed_slots):
+                    extra = ", ".join(
+                        f"{slot:03d}" for slot in sorted(fresh_slots - confirmed_slots)
+                    )
+                    self.call_from_thread(
+                        self._finish_library_load,
+                        screen,
+                        progress,
+                        token,
+                        None,
+                        plan,
+                        backup_path,
+                        "re-plan after backup would write slot(s) "
+                        f"{extra} that the fence did not show; nothing written",
+                    )
+                    return
+            outcome = write(
+                self.bridge,
+                plan.steps,
+                cancel=progress.cancel,
+                closing=lambda: self._closing,
+                progress=write_progress,
+                lock=self._bridge_lock,
+            )
+        except _BRIDGE_ERRORS as exc:
+            # ``xv.userwrite.write`` lets a plain device
+            # ``ValueError``/``RuntimeError`` propagate, so there is no
+            # outcome to report from. Hand the finisher what the
+            # progress callback recorded instead: the slots written
+            # before the failure, and the slot in flight (the last one
+            # started), which may be partially written. With no slot
+            # started the failure was not in a write -- planning, say --
+            # and the finisher takes its plain failure path.
+            in_flight_slot = started_slots[-1] if started_slots else None
+            written_before = tuple(started_slots[:-1]) if started_slots else ()
+            self.call_from_thread(
+                self._finish_library_load,
+                screen,
+                progress,
+                token,
+                None,
+                plan,
+                backup_path,
+                str(exc) or exc.__class__.__name__,
+                partial_written_slots=written_before,
+                partial_in_flight_slot=in_flight_slot,
+            )
+            return
+        self.call_from_thread(
+            self._finish_library_load,
+            screen,
+            progress,
+            token,
+            outcome,
+            plan,
+            backup_path,
+            "",
+        )
+
+    def _finish_library_load(
+        self,
+        screen: XvLibraryScreen,
+        progress: CaptureProgressScreen,
+        token: object,
+        outcome: Any,
+        plan: Any,
+        backup_path: str,
+        failure_message: str = "",
+        *,
+        partial_written_slots: Tuple[int, ...] = (),
+        partial_in_flight_slot: Optional[int] = None,
+    ) -> None:
+        """Retire the progress screen and report, on the main thread.
+
+        On the main thread, like the JV conversion finisher: retire the
+        progress screen, clear ``_busy``, then report. The changed-slot
+        record (``<backup>.changed.json``) is written here too, through
+        the shared writer in :mod:`xv.userbackup` -- the same file the
+        CLI writes, and the one ``db-undo-load`` requires before it will
+        offer the undo the report advertises. A record that could not be
+        written is carried in the report and suppresses the undo line.
+
+        The record is written before the progress screen's token is
+        checked: writes may already have gone out, so a stale token
+        must not skip the undo record for them. A stale token still
+        clears ``_busy``; it only skips the screen and report work.
+        """
+        # Imported here, not at module scope, for the reason the worker
+        # gives: importing this module in demo mode must not pull in
+        # xv.bridge and rtmidi (xv.userbackup reaches it via xv.capture).
+        from xv.userbackup import record_changed_slots
+
+        # Only an unnamed demo backup is in a temporary directory (see
+        # :meth:`_load_backup_path`); an explicitly named backup
+        # directory is honoured even in demo and is not labelled so.
+        demo_backup = self._demo and self._backup_dir is None
+        record_message = ""
+        partial = bool(
+            failure_message and plan is not None and partial_in_flight_slot is not None
+        )
+        if partial:
+            # A device error propagated out of the writer mid-sweep, so
+            # there is no outcome: earlier slots were written and the
+            # slot in flight may be partially written. Record every
+            # started slot for undo -- the written-before slots and the
+            # in-flight slot, in write order, no duplicates -- and
+            # report a partial write, never a success. Recording the
+            # in-flight slot is always safe: the undo re-plans against
+            # a fresh read, so a slot that was not actually written
+            # comes out ``identical`` and is skipped, while omitting it
+            # could strand a damaged slot with no way back.
+            recorded_slots: List[int] = []
+            for slot in partial_written_slots:
+                if slot not in recorded_slots:
+                    recorded_slots.append(slot)
+            if (
+                partial_in_flight_slot is not None
+                and partial_in_flight_slot not in recorded_slots
+            ):
+                recorded_slots.append(partial_in_flight_slot)
+            record_message = record_changed_slots(
+                backup_path, plan.bank_id, recorded_slots
+            )
+        elif not failure_message and outcome is not None and plan is not None:
+            # Every slot whose write was started -- written and failed
+            # alike, in write order: a failed slot's DT1 was sent, so it may
+            # be half-written and must be undoable exactly like a verified
+            # one. Written before the screen check, so the record exists
+            # even if the library screen has gone.
+            position = {step.slot: index for index, step in enumerate(plan.writing)}
+            started = [result.step.slot for result in outcome.written] + [
+                failure.step.slot for failure in outcome.failures
+            ]
+            started_slots = sorted(
+                set(started), key=lambda slot: position.get(slot, len(position))
+            )
+            record_message = record_changed_slots(
+                backup_path, plan.bank_id, started_slots
+            )
+        elif failure_message or outcome is None or plan is None:
+            # Nothing was written (the backup was refused, or the
+            # re-plan guard stopped the load): an unnamed demo load's
+            # temporary folder, created when the fence was fired, is
+            # empty and is removed -- unless a backup was taken into
+            # it, in which case ``os.rmdir`` inside refuses and the
+            # folder, with the backup the message names, stays.
+            self._remove_empty_demo_load_dir(backup_path)
+        retired = self._retire_capture(progress, token)
+        self._busy = False
+        if not retired:
+            return
+        if partial:
+            if self._library_screen is not screen:
+                return
+            self.push_screen(
+                ReportScreen(
+                    "Load failed",
+                    self._load_partial_report_body(
+                        plan,
+                        backup_path,
+                        partial_written_slots,
+                        partial_in_flight_slot,
+                        failure_message,
+                        record_message=record_message,
+                        demo=demo_backup,
+                    ),
+                )
+            )
+            return
+        if failure_message or outcome is None or plan is None:
+            message = failure_message or "load failed"
+            suffix = ""
+            if backup_path and os.path.exists(backup_path):
+                suffix = f"; backup taken at {backup_path}"
+            self._say_on(screen, f"load failed: {message}{suffix}", refused=True)
+            return
+        if self._library_screen is not screen:
+            return
+        self.push_screen(
+            ReportScreen(
+                "Load report",
+                self._load_report_body(
+                    plan,
+                    outcome,
+                    backup_path,
+                    record_message=record_message,
+                    demo=demo_backup,
+                ),
+            )
+        )
+
+    @staticmethod
+    def _load_partial_report_body(
+        plan: Any,
+        backup_path: str,
+        written_slots: Tuple[int, ...],
+        in_flight_slot: int,
+        failure_message: str,
+        *,
+        record_message: str = "",
+        demo: bool = False,
+    ) -> str:
+        """The partial-write report for a device error mid-sweep.
+
+        Says which slots were written before the failure, that the slot
+        in flight may be partially written, and where the backup is --
+        and, like the load report, offers the undo only when the
+        changed-slot record was actually written.
+        """
+        written_text = ", ".join(f"{slot:03d}" for slot in written_slots) or "none"
+        lines = [
+            f"load into {plan.bank_id} failed: {markup_escape(failure_message)}",
+            f"partial write: {len(written_slots)} slot(s) written before "
+            f"the failure: {written_text}",
+            f"slot {in_flight_slot:03d} may be partially written: it was "
+            "in flight when the device error happened",
+            "",
+            f"backup: {backup_path}",
+        ]
+        if demo:
+            lines.append(
+                "demo backup: this backup is in a temporary directory, "
+                "not the real backup folder"
+            )
+        if record_message:
+            lines.append(markup_escape(record_message))
+        else:
+            lines.append(f"undo: rxvcli db-undo-load {backup_path} --yes")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _load_report_body(
+        plan: Any,
+        outcome: Any,
+        backup_path: str,
+        *,
+        record_message: str = "",
+        demo: bool = False,
+    ) -> str:
+        """The load report: written, skipped, failed, mismatched, undo."""
+        lines = [
+            f"load into {plan.bank_id}: {len(outcome.written)} slot(s) written",
+            f"skipped: {len(plan.identical)} identical step(s), "
+            f"{len(plan.refused)} refused step(s)",
+        ]
+        for step in plan.refused:
+            lines.append(
+                f"refused slot {step.slot:03d} "
+                f"({markup_escape(step.item.name)}): "
+                f"{markup_escape(step.reason)}"
+            )
+        for failure in outcome.failures:
+            line = (
+                f"failed slot {failure.step.slot:03d} "
+                f"({markup_escape(failure.step.item.name)}): "
+                f"{markup_escape(failure.reason)}"
+            )
+            if failure.blocks_confirmed:
+                line += (
+                    f" ({failure.blocks_confirmed} block(s) confirmed; "
+                    "may be partially written)"
+                )
+            lines.append(line)
+        for result in outcome.written:
+            if result.mismatched:
+                lines.append(
+                    f"slot {result.step.slot:03d} "
+                    f"({markup_escape(result.step.item.name)}): "
+                    "block(s) did not read back as sent: "
+                    + ", ".join(markup_escape(label) for label in result.mismatched)
+                )
+        if outcome.unattempted:
+            slots = ", ".join(f"{step.slot:03d}" for step in outcome.unattempted)
+            lines.append(f"{len(outcome.unattempted)} slot(s) not attempted: {slots}")
+        if outcome.cancelled:
+            lines.append(
+                "cancelled: the sweep stopped early; slots listed as "
+                "not attempted were not sent"
+            )
+        if outcome.interrupted:
+            lines.append(
+                "interrupted: the sweep was interrupted; the slot in "
+                "flight may be partially written"
+            )
+        if outcome.stopped_by_timeout:
+            lines.append(
+                "stopped: the unit went silent (timeout); remaining "
+                "slots were not attempted"
+            )
+        lines.extend(("", f"backup: {backup_path}"))
+        if demo:
+            lines.append(
+                "demo backup: this backup is in a temporary directory, "
+                "not the real backup folder"
+            )
+        # The undo is offered only when its changed-slot record was
+        # written; otherwise the record's own message says so instead.
+        if record_message:
+            lines.append(markup_escape(record_message))
+        else:
+            lines.append(f"undo: rxvcli db-undo-load {backup_path} --yes")
+        return "\n".join(lines)
 
     def _cancel_library_captures(self) -> None:
         for cancel in list(self._capture_cancels):

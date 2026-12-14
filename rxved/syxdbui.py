@@ -21,15 +21,16 @@
 """rxved's thin layer over the shared library screen.
 
 Browsing, search, annotations, duplicate policy, dedupe, erase and close
-are the shared screen's. This subclass adds only rxved's two entry points
+are the shared screen's. This subclass adds only rxved's entry points
 -- a file picker that hands rows back through the public ``stage_import``
-seam, and a capture action that asks the application to run the silent
-device sweep in a worker -- plus a preview that asks it to run the
-edit-buffer load in one too. Nothing here writes a stored slot or
-restores user memory, and the write-gate key arms previews only: the
-temporary patch area, which a power cycle discards. The program's one
-stored write stays in the CLI, ``rxvcli db-restore``, which backs the
-three user banks up first.
+seam, a capture action that asks the application to run the silent
+device sweep in a worker, and a preview that asks it to run the
+edit-buffer load in one too. The send and load-file keys likewise hand
+the visible rows (or a picked file) to the application, which runs the
+mapping, the arm-then-fire fence, the backup and the write in a worker;
+this screen itself still sends nothing. The write-gate key arms
+previews of the temporary patch area, which a power cycle discards --
+and, now, the load that the fence separately governs slot by slot.
 
 The capture source is a
 :class:`~rxved.syxdblib.StagedCaptureSource`: by the time the shared
@@ -43,9 +44,10 @@ from __future__ import annotations
 import contextlib
 import os
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
 
 from rxved.picker import FilePickerScreen
 from rxved.screens import ConfirmScreen, ReportScreen
@@ -54,6 +56,7 @@ from vinsynlib.ui.hints import KeyHints
 from vinsynlib.ui.library import LibraryScreen, SourceRow, markup_escape
 from xv import importer
 from xv import syxdb as libdb
+from xv.importplan import SourceItem
 
 if TYPE_CHECKING:
     from xv import jvconvert
@@ -61,14 +64,18 @@ if TYPE_CHECKING:
 __all__ = ["LIBRARY_KEY_HINTS", "XvLibraryScreen", "jv_rows"]
 
 #: The keys this screen answers, for its legend. The shared screen binds them
-#: but never shows them, and the application has no Footer. Only keys that do
-#: something here are listed: ``i`` (send) and ``a`` (auto-preview) are bound
-#: by the shared screen and refuse on this one, and advertising a key that
-#: only refuses is worse than saying nothing. ``tests/test_library_legend.py``
-#: checks every entry against the bindings.
+#: but never shows them, and the application has no Footer. ``a``
+#: (auto-preview) is bound by the shared screen and refuses on this one, and
+#: advertising a key that only refuses is worse than saying nothing.
+#: ``i`` (send) hands the rows on screen to the application's load flow and
+#: ``o`` loads a file the same way, so both are advertised with their
+#: destination. ``tests/test_library_legend.py`` checks every entry against
+#: the bindings.
 LIBRARY_KEY_HINTS: tuple[str, ...] = (
     "↑↓ move",
     "I import file",
+    "o load file into user banks",
+    "i send to user banks",
     "c capture bank",
     "l preview",
     "w arm preview",
@@ -92,10 +99,13 @@ class _LibraryLegend(KeyHints):
 
     The library has no help screen of its own to point at, so the cap is the
     line count of the whole list at a narrow width rather than two lines and
-    a ``? for all keys`` that leads nowhere.
+    a ``? for all keys`` that leads nowhere. Advertising ``i`` and spelling
+    out ``o`` to their user-bank destination took the narrow-width count
+    from four lines to five; the cap follows the list rather than dropping
+    a key to keep the old number.
     """
 
-    MAX_LINES = 4
+    MAX_LINES = 5
     MORE = "…"
 
 
@@ -186,6 +196,13 @@ def _nothing_imported(source: importer.ImportSource, path: str) -> str:
 class XvLibraryScreen(LibraryScreen):
     """The shared browser with a file picker and an asynchronous capture."""
 
+    # `o` is free on this screen: the shared bindings run f, t, n, /, V, v,
+    # s, w, I, c, D, i, l, a, p, E, esc and q, and none of them is `o`.
+    # Textual merges this onto the shared screen's bindings by key.
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("o", "load_file", "Load file"),
+    ]
+
     # The shared dialog fills the screen; leave the legend the lines it needs.
     DEFAULT_CSS = """
     XvLibraryScreen > Vertical#library-dialog { height: 1fr; }
@@ -234,6 +251,7 @@ class XvLibraryScreen(LibraryScreen):
         self._bank_id = bank_id
         self._picker_open = False
         self._import_request: object | None = None
+        self._load_request: object | None = None
 
     @property
     def bank_id(self) -> str:
@@ -244,15 +262,59 @@ class XvLibraryScreen(LibraryScreen):
 
     def _unavailable(self, what: str) -> None:
         self.say(
-            f"{what} is not offered here: this screen has no write path "
-            f"and never writes to, previews on, or restores hardware. "
-            f"`rxvcli db-restore` writes one record, after backing the "
-            f"user banks up.",
+            f"{what} needs the rxved application, not a bare screen: "
+            f"the application owns the write gate, the three-bank backup "
+            f"and the block-by-block read-back. "
+            f"`rxvcli db-load` does the same from the command line.",
             refused=True,
         )
 
     def action_send(self) -> None:
-        self._unavailable("sending a record to the unit")
+        """Hand the rows on screen to the application's load flow (``i``)."""
+        app: Any = self.app
+        request = getattr(app, "request_library_load", None)
+        if request is None:
+            self._unavailable("sending a record to the unit")
+            return
+        request(self)
+
+    def load_items(self) -> tuple[SourceItem, ...]:
+        """The currently visible rows as load items, built on this thread.
+
+        The library store is main-thread-only, so the conversion from a
+        visible store row to an :class:`~xv.importplan.SourceItem` happens
+        here, where the screen reads its rows -- never in the app's worker.
+        """
+        items: list[SourceItem] = []
+        for row in self.current_rows():
+            label = str(getattr(row, "source_label", "") or "")
+            if not label:
+                label = str(getattr(row, "source_kind", "") or "")
+            slot = getattr(row, "source_slot", None)
+            items.append(
+                SourceItem(
+                    kind=str(row.kind),
+                    body=bytes(row.record),
+                    name=str(row.name).rstrip(),
+                    source_label=label,
+                    source_slot=None if slot is None else int(slot),
+                )
+            )
+        return tuple(items)
+
+    def load_bank_guess(self) -> str:
+        """The destination bank the visible rows imply, or ``""``.
+
+        ``"R-USER"`` when every visible row is a rhythm set and ``"USER"``
+        when every one is a patch; anything else -- no rows, a mixture, or
+        a kind with no writable user bank -- guesses nothing.
+        """
+        kinds = {str(row.kind) for row in self.current_rows()}
+        if kinds == {"rhythm"}:
+            return "R-USER"
+        if kinds == {"patch"}:
+            return "USER"
+        return ""
 
     def action_toggle_auto_preview(self) -> None:
         # A cursor move would have to send from the main thread, and this
@@ -295,6 +357,59 @@ class XvLibraryScreen(LibraryScreen):
     def show_preview_result(self, result: Any) -> None:
         """Render a verdict the worker produced, on the main thread."""
         self._say_preview_result(result)
+
+    # --- file load ----------------------------------------------------------
+
+    def action_load_file(self) -> None:
+        """Push a picker for a file to load into the user banks (``o``).
+
+        The picked path goes straight to the application's load flow; the
+        file is not imported into the library first. The picker dance is
+        ``action_import``'s, with its own token so a stale callback from
+        one picker can never route a path into the other flow.
+        """
+        busy = self.refuse_if_busy()
+        if busy is not None:
+            self.say(busy, refused=True)
+            return
+        if self._picker_open:
+            self.say("a file picker is already open", refused=True)
+            return
+        app: Any = self.app
+        if getattr(app, "request_library_load_file", None) is None:
+            self.say(
+                "load file needs the rxved application, not a bare screen",
+                refused=True,
+            )
+            return
+        self._picker_open = True
+        token = object()
+        self._load_request = token
+        start = self._start_folder()
+        self.say("choose a file to load…")
+        self.app.push_screen(
+            FilePickerScreen(start),
+            lambda path: self._picked_load(path, token),
+        )
+
+    def _picked_load(self, path: str | None, token: object) -> None:
+        if self._load_request is not token or not self.is_mounted:
+            return
+        self._load_request = None
+        self._picker_open = False
+        if path is None:
+            self.say("load file cancelled; nothing sent")
+            return
+        self._remember_folder(path)
+        app: Any = self.app
+        request = getattr(app, "request_library_load_file", None)
+        if request is None:
+            self.say(
+                "load file needs the rxved application, not a bare screen",
+                refused=True,
+            )
+            return
+        request(self, path)
 
     # --- file import --------------------------------------------------------
 

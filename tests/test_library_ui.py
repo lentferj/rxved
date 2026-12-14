@@ -161,7 +161,7 @@ class TestOwnership:
 
 
 class TestCapabilityRefusals:
-    async def test_send_and_auto_preview_refuse_and_persist_nothing(
+    async def test_gate_locked_send_and_auto_preview_refuse_and_persist_nothing(
         self, tmp_path: Path
     ) -> None:
         config_path = tmp_path / "config.toml"
@@ -172,12 +172,21 @@ class TestCapabilityRefusals:
                 assert app._library_store is not None
                 before = config_path.read_text() if config_path.exists() else None
                 status = screen.query_one("#library-status", Static)
-                for key in ("i", "a"):
-                    await pilot.press(key)
-                    await pilot.pause()
-                    text = str(status.render())
-                    assert "not offered" in text or "no write path" in text, (key, text)
-                    assert app.screen is screen
+                # `i` reaches the load flow now; with the gate locked it is
+                # refused by name of the gate, not by a missing write path.
+                await pilot.press("i")
+                await pilot.pause()
+                await pilot.pause()
+                text = str(status.render())
+                assert "write gate is locked" in text, text
+                assert app.screen is screen
+                # `a` (auto-preview) still refuses on this screen, in its
+                # own words.
+                await pilot.press("a")
+                await pilot.pause()
+                text = str(status.render())
+                assert "auto-preview is not offered" in text, text
+                assert app.screen is screen
                 # `l` with the gate locked is a refusal, not a load.
                 await pilot.press("l")
                 await pilot.pause()

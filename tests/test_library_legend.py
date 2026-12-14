@@ -32,8 +32,9 @@ from rxved.favorites import Favorites
 from rxved.syxdbui import LIBRARY_KEY_HINTS, XvLibraryScreen, _LibraryLegend
 from xv import syxdb as libdb
 
-#: The keys the shared screen binds that this one only refuses.
-REFUSED_ACTIONS = {"send", "toggle_auto_preview"}
+#: The keys the shared screen binds that this one only refuses. ``send``
+#: (``i``) is no longer one: it hands the rows on screen to the load flow.
+REFUSED_ACTIONS = {"toggle_auto_preview"}
 
 #: A hint's key as the binding spells it.
 KEY_NAMES = {"*": "asterisk", "/": "slash", "esc": "escape"}
@@ -70,7 +71,12 @@ class TestTheListIsTrue:
 
     def test_the_refusing_keys_are_not_advertised(self) -> None:
         text = " ".join(LIBRARY_KEY_HINTS)
-        assert "send" not in text and "auto-preview" not in text
+        # The one genuine refusal stays unadvertised ...
+        assert "auto-preview" not in text
+        # ... and the send key, which used to refuse, is advertised now,
+        # with the destination the load flow writes to.
+        assert "i send to user banks" in text
+        assert "o load file into user banks" in text
 
     def test_the_legend_has_no_pointer_to_a_help_screen(self) -> None:
         assert "?" not in _LibraryLegend.MORE

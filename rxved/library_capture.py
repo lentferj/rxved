@@ -69,13 +69,26 @@ class CaptureProgressScreen(ModalScreen[None]):
         Binding("q", "request_cancel", "Cancel"),
     ]
 
-    def __init__(self, label: str, planned: int, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        label: str,
+        planned: int,
+        *,
+        title: str | None = None,
+        hint: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         #: The sweep's cooperative stop. The worker checks it between
         #: requests; it is never used to close a port underneath a read.
         self.cancel = threading.Event()
         self._label = label
         self._planned = planned
+        #: Optional title/hint overrides, for a sweep that is not a silent
+        #: read (the library load backs up, then writes). ``None`` keeps
+        #: the reading wording this screen was built for.
+        self._title = title
+        self._hint = hint
         self._attempted = 0
         self._failures = 0
         self._unattempted = 0
@@ -86,13 +99,16 @@ class CaptureProgressScreen(ModalScreen[None]):
             yield Label("", id="capture-title")
             yield Static("", id="capture-counts")
             yield Static(
-                "silent reads · esc/q cancel after this request",
+                self._hint
+                if self._hint is not None
+                else "silent reads · esc/q cancel after this request",
                 id="capture-hint",
                 classes="hint",
             )
 
     def on_mount(self) -> None:
-        self.query_one("#capture-title", Label).update(f"Reading {self._label}")
+        title = self._title if self._title is not None else f"Reading {self._label}"
+        self.query_one("#capture-title", Label).update(title)
         self._show()
 
     def _show(self) -> None:

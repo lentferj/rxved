@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import sqlite3
 import sys
@@ -53,7 +54,8 @@ from vinsynlib import render, syxdb
 
 from xv import banks
 from xv import capture as cap
-from xv import importer, jv, jvconvert, layouts, records, restore
+from xv import importer, importplan, jv, jvconvert, layouts, records, restore
+from xv import userbackup, userwrite
 from xv import syxdb as libdb
 from xv.layouts import KINDS
 
@@ -87,9 +89,16 @@ OFFLINE_COMMANDS: tuple[str, ...] = (
 )
 
 #: The ``db-*`` commands that talk to the instrument: one reads it, one
-#: writes a single record back into a user slot, and one converts JV-1080
-#: patches through the edit buffer.
-DEVICE_COMMANDS: tuple[str, ...] = ("db-capture", "db-restore", "db-jv-import")
+#: writes a single record back into a user slot, one converts JV-1080
+#: patches through the edit buffer, one loads a planned batch of records
+#: into a user bank, and one writes a load run's changed slots back.
+DEVICE_COMMANDS: tuple[str, ...] = (
+    "db-capture",
+    "db-restore",
+    "db-jv-import",
+    "db-load",
+    "db-undo-load",
+)
 
 
 class UsageError(ValueError):
@@ -1049,7 +1058,12 @@ def _backup_path(args: argparse.Namespace) -> str:
     """Where the pre-write backup goes: never the library, never reused."""
     if args.backup:
         return os.path.abspath(str(args.backup))
-    target = _target_path(args.db)
+    # Resolve through _capture_target, not _target_path: a --demo run with
+    # no explicit --db targets ":memory:" (see _capture_target), so its
+    # implicit backup belongs in the temp dir below rather than beside the
+    # user's real library. An explicit --db is still honoured, even in demo.
+    # db-restore shares this path, so it gets the same demo-safe default.
+    target = _capture_target(args)
     folder = (
         tempfile.gettempdir()
         if target == ":memory:"
@@ -1067,9 +1081,6 @@ def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]
     refusal -- not a warning -- because a backup with holes in it would
     leave the very slots a restore is about to overwrite unprotected.
     """
-    if os.path.exists(path):
-        raise UsageError(f"{path} already exists; choose a fresh --backup path")
-    selection = cap.selection(cap.CAPTURABLE_BANKS)
 
     def progress(
         slot: Any, attempted: int, planned: int, failures: int, unattempted: int
@@ -1081,51 +1092,17 @@ def _backup_user_banks(device: Any, path: str) -> tuple[int, cap.CaptureOutcome]
             line += f"  failed {failures}, unattempted {unattempted}"
         print(line, end="", file=sys.stderr, flush=True)
 
-    outcome = cap.capture(device, selection, progress=progress)
-    print("", file=sys.stderr)
-    if outcome.cancelled:
-        raise UsageError(
-            f"backup cancelled after {outcome.attempted}/{outcome.planned} "
-            f"request(s); nothing was written to the instrument",
-            1,
-        )
-    if outcome.failures or outcome.unattempted or not outcome.records:
-        details = "; ".join(
-            f"{failure.slot}: {failure.reason}" for failure in outcome.failures
-        )
-        raise UsageError(
-            f"backup incomplete ({len(outcome.failures)} failed, "
-            f"{len(outcome.unattempted)} unattempted); nothing was written "
-            f"to the instrument" + (f": {details}" if details else ""),
-            1,
-        )
-    store = libdb.store(path)
-    count = 0
-    written = False
+    existed = os.path.exists(path)
     try:
-        with store.transaction():
-            for captured in outcome.records:
-                slot = captured.slot
-                store.insert_record(
-                    captured.body,
-                    kind=slot.kind,
-                    source_kind="device",
-                    source_path="",
-                    source_slot=slot.number,
-                    source_label=slot.bank_id,
-                )
-        count = store.count()
-        written = True
-    except (sqlite3.Error, ValueError, KeyError) as exc:
-        raise UsageError(f"backup could not be written to {path}: {exc}", 1) from exc
-    finally:
-        # Closed before the half-written file is removed: a Windows host
-        # will not unlink a file that is still open.
-        store.close()
-        if not written:
-            with contextlib.suppress(OSError):
-                os.unlink(path)
-    return count, outcome
+        result = userbackup.backup_user_banks(device, path, progress=progress)
+    except userbackup.BackupRefused as exc:
+        # The blank line ends the progress line the sweep was printing;
+        # a path refused before any request has no line to end.
+        if not existed:
+            print("", file=sys.stderr)
+        raise UsageError(str(exc), 1) from exc
+    print("", file=sys.stderr)
+    return result.count, result.outcome
 
 
 def _captured_name(outcome: cap.CaptureOutcome, bank_id: str, slot: int) -> str:
@@ -1199,6 +1176,862 @@ def _cmd_restore(args: argparse.Namespace, device: Any) -> int:
     return 0
 
 
+# --- batch load ----------------------------------------------------------------
+
+#: The record kinds a load into USER or R-USER can hold; anything else a
+#: source holds is reported and ignored, never silently dropped.
+_LOAD_KINDS = ("patch", "rhythm")
+
+#: The one send pace proven on the maintainer's unit; the default when
+#: ``--gap`` is not given, as in :func:`_apply_jv_pace`.
+_LOAD_PACE = 0.1
+
+
+def _load_item(
+    body: bytes, kind: str, source_label: str, source_slot: int | None
+) -> importplan.SourceItem:
+    """One prepared record, its name decoded from its own body."""
+    return importplan.SourceItem(
+        kind=kind,
+        body=body,
+        name=str(libdb.CODEC.name(body, kind)).rstrip(),
+        source_label=source_label,
+        source_slot=source_slot,
+    )
+
+
+def _record_numbers(args: argparse.Namespace) -> list[int]:
+    """The ``--record`` numbers given, repeatable and 1-based."""
+    raw = getattr(args, "record", None)
+    if raw is None:
+        return []
+    if isinstance(raw, int):
+        return [raw]
+    return [int(number) for number in raw]
+
+
+def _load_items_from_file(
+    args: argparse.Namespace, path: str
+) -> tuple[importplan.SourceItem, ...]:
+    """The usable records of one file, after any ``--record`` selection."""
+    if os.path.isdir(path):
+        raise UsageError(f"{path} is a directory, not a file", 1)
+    try:
+        source = importer.read_import(path)
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"{path}: {exc}", 1) from exc
+    usable = [record for record in source.records if record.kind in _LOAD_KINDS]
+    ignored = len(source.records) - len(usable)
+    if ignored:
+        print(
+            f"ignored {ignored} record(s) in {path} that are not patches or rhythms",
+            file=sys.stderr,
+        )
+    numbers = _record_numbers(args)
+    if numbers:
+        chosen: list[importer.ImportedRecord] = []
+        for number in numbers:
+            if not 1 <= number <= len(usable):
+                raise UsageError(
+                    f"--record {number} is out of range: {path} holds "
+                    f"{len(usable)} usable record(s) (patch or rhythm)"
+                )
+            chosen.append(usable[number - 1])
+    else:
+        chosen = usable
+    if not chosen:
+        raise UsageError(f"{path}: no patch or rhythm records to load", 1)
+    return tuple(
+        _load_item(bytes(record.body), record.kind, record.area_label, record.slot)
+        for record in chosen
+    )
+
+
+def _load_items_from_library(
+    args: argparse.Namespace,
+) -> tuple[importplan.SourceItem, ...]:
+    """The usable library rows named by repeatable ``--id``."""
+    raw = getattr(args, "id", None) or []
+    ids = [raw] if isinstance(raw, int) else list(raw)
+    items: list[importplan.SourceItem] = []
+    ignored = 0
+    # Open the demo-safe capture target, not ``args.db`` directly: with
+    # ``--demo`` and no explicit ``--db`` this reads the in-memory library
+    # a demo run invents its data in, never the user's real library --
+    # the same rule :func:`_capture_target` states. An explicit ``--db``
+    # is still honoured, even in demo.
+    with snapshot_store(_capture_target(args)) as store:
+        for record_id in ids:
+            row = _one_id(store, int(record_id))
+            if row.kind not in _LOAD_KINDS:
+                ignored += 1
+                continue
+            items.append(
+                _load_item(
+                    bytes(row.record), row.kind, row.source_label, row.source_slot
+                )
+            )
+    if ignored:
+        print(
+            f"ignored {ignored} library record(s) that are not patches or rhythms",
+            file=sys.stderr,
+        )
+    if not items:
+        raise UsageError("no patch or rhythm records to load", 1)
+    return tuple(items)
+
+
+def _load_items(args: argparse.Namespace) -> tuple[importplan.SourceItem, ...]:
+    """The prepared source records for a load, from ``--file`` or ``--id``."""
+    if getattr(args, "record", None) and getattr(args, "id", None):
+        raise UsageError(
+            "--record picks record(s) inside --file; it has no meaning with --id"
+        )
+    file_path = getattr(args, "file", None)
+    if file_path is not None:
+        return _load_items_from_file(args, str(file_path))
+    return _load_items_from_library(args)
+
+
+def _parse_load_map(
+    args: argparse.Namespace, items: Sequence[importplan.SourceItem]
+) -> tuple[tuple[int, int], ...]:
+    """The ``--map SRC:DST`` entries as ``(0-based source index, slot)`` pairs."""
+    raw_entries = getattr(args, "map", None) or []
+    if isinstance(raw_entries, str):
+        raw_entries = [raw_entries]
+    parsed: list[tuple[int, int]] = []
+    for raw in raw_entries:
+        text = str(raw)
+        parts = text.split(":")
+        if len(parts) != 2:
+            raise UsageError(f"--map {text!r} is not SRC:DST")
+        try:
+            src, dst = int(parts[0]), int(parts[1])
+        except ValueError as exc:
+            raise UsageError(f"--map {text!r} is not SRC:DST") from exc
+        if src < 1 or dst < 1:
+            raise UsageError(f"--map {text!r}: SRC and DST are 1-based numbers")
+        if src > len(items):
+            raise UsageError(
+                f"--map {text!r}: source record {src} is outside the "
+                f"{len(items)} chosen source record(s)"
+            )
+        parsed.append((src - 1, dst))
+    return tuple(parsed)
+
+
+def _check_load_backup(args: argparse.Namespace, path: str) -> None:
+    """Refuse a backup path that would be unsafe: the checks ``db-restore`` makes."""
+    # A demo load/undo with no explicit --db targets ":memory:" (see
+    # _capture_target): it invents its data and must not resolve to the
+    # user's real library. The same applies to every load/undo target below.
+    if os.path.abspath(path) == os.path.abspath(_capture_target(args)):
+        raise UsageError(f"{path} is the library itself; a backup must be its own file")
+    if os.path.exists(path):
+        raise UsageError(f"{path} already exists; choose a fresh --backup path")
+    folder = os.path.dirname(path) or "."
+    if not os.path.isdir(folder):
+        raise UsageError(f"{folder} is not a directory")
+
+
+def _resolve_load_backup_path(args: argparse.Namespace) -> str:
+    """The backup path to use: the one preflight checked, or a fresh checked one.
+
+    If ``args`` carries a ``load_backup_path`` from preflight, that exact
+    path is used rather than recomputing one (a recomputed stamped path
+    would be a different file from the one that was checked). The check
+    is repeated either way, so a path that has become unsafe since
+    preflight -- or a handler reached with no preflight at all -- is
+    still refused before anything is sent. Checking never creates the
+    folder: a missing folder is a refusal, not a side effect.
+    """
+    cached = getattr(args, "load_backup_path", None)
+    path = str(cached) if isinstance(cached, str) and cached else _backup_path(args)
+    _check_load_backup(args, path)
+    args.load_backup_path = path
+    return path
+
+
+def _load_plan_and_source(
+    args: argparse.Namespace,
+) -> tuple[importplan.SourceItem, ...]:
+    """Prepare a load before any port opens, and cache it on ``args``.
+
+    Reads and selects the source records, probes the target library,
+    checks the backup path and parses any ``--map``. The plan refusals do
+    not depend on the snapshot, so the selection is also planned here
+    against an empty snapshot and any refused step (or a planner
+    ``ValueError``, wrapped as ``UsageError(..., 2)`` by
+    :func:`_build_load_plan`) is refused before any port opens or backup
+    file is created. The handler still re-plans against the real snapshot
+    the pre-write backup provides and keeps its own refusal check, so it
+    does not depend on this preflight having run.
+    """
+    items = _load_items(args)
+    args.load_items = items
+    _probe_existing_target(_capture_target(args))
+    _resolve_load_backup_path(args)
+    args.load_map = (
+        None if getattr(args, "whole", False) else _parse_load_map(args, items)
+    )
+    plan = _build_load_plan(args, items, importplan.Snapshot())
+    if plan.refused:
+        detail = "; ".join(
+            f"slot {step.slot:03d} refused: {step.reason}" for step in plan.refused
+        )
+        raise UsageError(f"load refused; nothing was written: {detail}", 2)
+    return items
+
+
+def _preflight_load(args: argparse.Namespace) -> None:
+    """Refuse an unconfirmed load, naming what it would overwrite.
+
+    Without ``--yes`` the per-slot names cannot be shown yet: reading
+    what a slot holds needs the unit, and the snapshot is taken only
+    with the backup that precedes a confirmed write. That is stated
+    plainly rather than guessed at from the library.
+    """
+    items = _load_plan_and_source(args)
+    if getattr(args, "yes", False):
+        return
+    gap = getattr(args, "gap", None)
+    pace = float(gap) if gap is not None else _LOAD_PACE
+    slots = len(items) if getattr(args, "whole", False) else len(args.load_map or ())
+    raise UsageError(
+        f"this loads {len(items)} record(s) into {args.bank}: it would "
+        f"overwrite {slots} slot(s) there, assuming the whole selection; "
+        f"backup: {args.load_backup_path}; pacing {pace} s. The names in "
+        "the slots it would replace cannot be shown yet, because reading "
+        "them needs the unit (the snapshot is taken with the backup). "
+        "Nothing has been sent. Re-run with --yes.",
+        2,
+    )
+
+
+def _apply_load_pace(device: Any, args: argparse.Namespace) -> None:
+    """Pace a load: ``--gap`` if given, else the one proven pace."""
+    if getattr(args, "gap", None) is not None:
+        _apply_pace(device, args)
+        return
+    pace = getattr(device, "pace", None)
+    if pace is None:
+        raise UsageError("this device has no settable send pace")
+    pace(_LOAD_PACE)
+
+
+def _destination_snapshot(
+    outcome: cap.CaptureOutcome, bank_id: str
+) -> importplan.Snapshot:
+    """What the destination bank holds now, from the backup just taken."""
+    names: dict[int, str] = {}
+    bodies: dict[int, bytes] = {}
+    for captured in outcome.records:
+        if captured.slot.bank_id != bank_id:
+            continue
+        names[captured.slot.number] = str(
+            libdb.CODEC.name(captured.body, captured.slot.kind)
+        ).rstrip()
+        bodies[captured.slot.number] = bytes(captured.body)
+    return importplan.Snapshot(names=names, bodies=bodies)
+
+
+def _build_load_plan(
+    args: argparse.Namespace,
+    items: Sequence[importplan.SourceItem],
+    snapshot: importplan.Snapshot,
+) -> importplan.LoadPlan:
+    """Plan the prepared items into the destination bank, or refuse whole."""
+    try:
+        if getattr(args, "whole", False):
+            return importplan.plan_whole(items, args.bank, snapshot)
+        mapping = getattr(args, "load_map", None)
+        if not isinstance(mapping, tuple):
+            mapping = _parse_load_map(args, items)
+        if not mapping:
+            raise UsageError("choose --whole or at least one --map SRC:DST")
+        return importplan.plan_map(items, args.bank, mapping, snapshot)
+    except ValueError as exc:
+        raise UsageError(str(exc), 2) from exc
+
+
+def _print_load_plan(plan: importplan.LoadPlan) -> None:
+    """The whole plan, before anything is sent: every step and its verdict."""
+    for step in plan.steps:
+        head = (
+            f'slot {step.slot:03d} <- "{step.item.name}" (replaces "{step.replaces}")'
+        )
+        if step.state == "identical":
+            print(f"{head} identical, skipped")
+        elif step.state == "refused":
+            print(f"{head} refused: {step.reason}")
+        else:
+            print(head)
+    print(f"{len(plan.writing)} slot(s) will be overwritten in {plan.bank_id}")
+
+
+def _report_load_outcome(outcome: userwrite.WriteOutcome, backup_path: str) -> None:
+    """A write sweep's failures, mismatches and the partial-write warnings.
+
+    Every failure gets its own partial-write warning, however many blocks
+    were confirmed before it. ``write_record_blocks`` sends a block's DT1
+    before it reads that block back, so a failure with zero blocks
+    confirmed may already have sent the first block -- for a patch, the
+    Common block carrying its name. Gating the warning on a non-zero
+    confirmed count, or on an interrupt, would leave exactly that slot
+    unwarned and, because only verified slots were recorded for undo,
+    unrestorable.
+    """
+    for failure in outcome.failures:
+        print(f"slot {failure.step.slot:03d}: {failure.reason}", file=sys.stderr)
+    for result in outcome.written:
+        if result.mismatched:
+            print(
+                f"slot {result.step.slot:03d}: blocks did not read back "
+                f"identical: {', '.join(result.mismatched)}",
+                file=sys.stderr,
+            )
+    if outcome.stopped_by_timeout:
+        print(
+            "stopped by timeout: the unit went silent; "
+            f"{len(outcome.unattempted)} slot(s) not sent",
+            file=sys.stderr,
+        )
+    if outcome.interrupted:
+        print("interrupted", file=sys.stderr)
+    if outcome.cancelled:
+        print(
+            f"cancelled after {outcome.attempted}/{outcome.planned} write(s)",
+            file=sys.stderr,
+        )
+    for failure in outcome.failures:
+        line = (
+            f"WARNING: slot {failure.step.slot:03d} may be partially "
+            "overwritten: its write was started and not confirmed"
+        )
+        if failure.blocks_confirmed:
+            line += (
+                f"; {failure.blocks_confirmed} block(s) confirmed before the failure"
+            )
+        line += f". Backup: {backup_path}"
+        print(line, file=sys.stderr)
+
+
+def _slots_in_write_order(plan: importplan.LoadPlan, slots: Sequence[int]) -> list[int]:
+    """The given slots deduplicated, in the order ``plan.writing`` reaches them."""
+    position = {step.slot: index for index, step in enumerate(plan.writing)}
+    return sorted(set(slots), key=lambda slot: position.get(slot, len(position)))
+
+
+def _started_slots(
+    plan: importplan.LoadPlan, outcome: userwrite.WriteOutcome
+) -> list[int]:
+    """Every slot whose write was started, in write order, without duplicates.
+
+    ``written`` and ``failures`` are each in attempt order but are not
+    merged, so the combined set is ordered by each step's position in
+    ``plan.writing``. A failed slot counts: its DT1 was sent before the
+    read-back that failed, so it may be half-written and must be recorded
+    for undo exactly like a verified one.
+    """
+    started = [result.step.slot for result in outcome.written] + [
+        failure.step.slot for failure in outcome.failures
+    ]
+    return _slots_in_write_order(plan, started)
+
+
+def _not_confirmed_slots(
+    plan: importplan.LoadPlan, outcome: userwrite.WriteOutcome
+) -> list[int]:
+    """Started slots that were not confirmed, in write order."""
+    unconfirmed = [failure.step.slot for failure in outcome.failures] + [
+        result.step.slot for result in outcome.written if result.mismatched
+    ]
+    return _slots_in_write_order(plan, unconfirmed)
+
+
+def _record_changed_slots(path: str, bank_id: str, slots: Sequence[int]) -> None:
+    """Record which slots a load changed, beside its backup, for a later undo.
+
+    A failure here is reported and does not undo a load that already
+    landed; it only means the undo command is then unavailable for it.
+    """
+    message = userbackup.record_changed_slots(path, bank_id, slots)
+    if message:
+        print(message, file=sys.stderr)
+
+
+def _writer_interrupted(
+    plan: importplan.LoadPlan,
+    path: str,
+    started: Sequence[int],
+    current_slot: int | None,
+) -> int:
+    """Report a writer that raised ``KeyboardInterrupt`` instead of returning.
+
+    ``started`` is the slots the sweep actually started, tracked by the
+    caller's progress callback (one entry per progress call) and passed
+    in, rather than inferred from an attempt count minus one -- that
+    inference assumed every earlier write in plan order had succeeded.
+    The in-flight slot is recorded for undo together with the slots
+    started before it, in write order and without duplicates: the
+    interrupt can land after ``write_record_blocks`` returned, so that
+    slot may be fully overwritten, and the undo re-plans against a fresh
+    read of the unit, so a slot that was never written simply comes out
+    ``identical`` and is skipped. Recording a started slot is always
+    safe; omitting one can strand a damaged slot. The ``loaded`` count
+    is the recorded count, so the two cannot disagree. Exit is 130 --
+    the same verdict an interrupted outcome gets.
+
+    When no progress call happened yet (``current_slot`` is ``None``
+    and nothing was started) nothing was sent to any slot: say the
+    interrupt came before any write started, name no slot as partially
+    overwritten, and record nothing -- in particular no empty
+    changed-slot record -- while still exiting 130.
+    """
+    skipped = len(plan.identical) + len(plan.refused)
+    if current_slot is None and not started:
+        print(
+            "interrupted before any write started; nothing was written to any slot",
+            file=sys.stderr,
+        )
+        print(f"loaded 0 of {len(plan.writing)}, skipped {skipped}")
+        return 130
+    slot = current_slot if current_slot is not None else started[-1]
+    print(
+        f"WARNING: slot {slot:03d} may be partially overwritten "
+        f"(partially written). Backup: {path}",
+        file=sys.stderr,
+    )
+    changed = _slots_in_write_order(plan, [*started, slot])
+    _record_changed_slots(path, plan.bank_id, changed)
+    print(f"loaded {len(changed)} of {len(plan.writing)}, skipped {skipped}")
+    return 130
+
+
+def _cmd_load(args: argparse.Namespace, device: Any) -> int:
+    """Write a planned batch of records into a user bank. **Destructive.**
+
+    The fence, in order: ``--yes`` (checked here too, not only in
+    preflight), the backup path (the one preflight checked, or one
+    computed and checked here when preflight did not run), pace, a full
+    three-bank backup, the plan against the snapshot that backup
+    provides, the plan printed in full, then the writes -- each verified
+    block by block by read-back inside :func:`xv.userwrite.write` --
+    and finally every started slot recorded beside the backup: verified
+    ones and failed ones alike, because a slot whose write was started
+    may be half-written even when its read-back failed, and
+    ``db-undo-load`` must be able to restore it. Every failure is warned
+    about by name (:func:`_report_load_outcome`).
+
+    Refusals are all-or-nothing, as they already are for
+    ``db-undo-load``: a plan containing any refused step stops the whole
+    run before the first DT1 is sent, not per slot. The backup has
+    already been taken by then -- reading the destination bank is how
+    the plan is built -- but nothing is written to the instrument.
+    """
+    if not getattr(args, "yes", False):
+        raise UsageError("load requires --yes; nothing has been sent", 2)
+    if device is None:
+        print("error: load needs a device (or --demo)", file=sys.stderr)
+        return 1
+    cached = getattr(args, "load_items", None)
+    if isinstance(cached, tuple):
+        items = cast("tuple[importplan.SourceItem, ...]", cached)
+    else:
+        items = _load_items(args)
+        args.load_items = items
+    path = _resolve_load_backup_path(args)
+    _apply_load_pace(device, args)
+    count, backup_outcome = _backup_user_banks(device, path)
+    print(f"backed up {count} user-bank record(s) to {path}")
+    snapshot = _destination_snapshot(backup_outcome, args.bank)
+    plan = _build_load_plan(args, items, snapshot)
+    _print_load_plan(plan)
+    if plan.refused:
+        print(
+            f"{len(plan.refused)} record(s) refused; nothing was written",
+            file=sys.stderr,
+        )
+        return 1
+    if not plan.writing:
+        print("every selected record is already in place; nothing was written")
+        return 0
+    started_slots: list[int] = []
+    current_slot: int | None = None
+
+    def progress(
+        step: importplan.Step, count: int, planned: int, failures: int
+    ) -> None:
+        nonlocal current_slot
+        started_slots.append(step.slot)
+        current_slot = step.slot
+        line = render.progress(f"{step.bank_id} {step.slot:03d}", count, planned)
+        if failures:
+            line += f"  failed {failures}"
+        print(line, end="", file=sys.stderr, flush=True)
+
+    try:
+        outcome = userwrite.write(device, plan.steps, progress=progress)
+    except KeyboardInterrupt:
+        # xv.userwrite turns a device interrupt into an outcome; this is
+        # the belt to that brace, for a writer that raises instead. The
+        # in-flight slot may be half-written either way, so it is named
+        # with the backup before anything else is reported.
+        print("", file=sys.stderr)
+        return _writer_interrupted(plan, path, started_slots, current_slot)
+    print("", file=sys.stderr)
+    _report_load_outcome(outcome, path)
+    started = _started_slots(plan, outcome)
+    _record_changed_slots(path, plan.bank_id, started)
+    skipped = len(plan.identical) + len(plan.refused)
+    line = f"loaded {len(started)} of {outcome.planned}, skipped {skipped}"
+    not_confirmed = _not_confirmed_slots(plan, outcome)
+    if not_confirmed:
+        named = ", ".join(f"{slot:03d}" for slot in not_confirmed)
+        line += f", {len(not_confirmed)} slot(s) not confirmed: {named}"
+    print(line)
+    if outcome.interrupted:
+        return 130
+    # ``plan.clean`` needs no test here: the refusal branch above has
+    # already returned, so reaching this line means the plan was clean.
+    return 0 if outcome.clean else 1
+
+
+# --- undo a load ---------------------------------------------------------------
+
+
+def _read_changed_slots(backup: str) -> tuple[str, tuple[int, ...]]:
+    """The bank and slots a load run recorded beside its backup.
+
+    The record is the ``<backup>.changed.json`` ``db-load`` writes, listing
+    every slot whose write was started -- verified or not -- so a
+    half-written slot can be restored. A
+    missing or unreadable record cannot say which slots changed, so the
+    backup cannot be undone slot-by-slot; a whole-bank restore is
+    deliberately not offered here. A record of the wrong shape names the
+    bad value rather than being guessed at.
+    """
+    changed_path = f"{backup}.changed.json"
+    try:
+        with open(changed_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise UsageError(
+            f"{changed_path}: this file does not record which slots a load "
+            f"changed ({exc}), so {backup} cannot be undone slot-by-slot; "
+            "a whole-bank restore is deliberately not offered here",
+            1,
+        ) from exc
+    if not isinstance(payload, dict):
+        raise UsageError(
+            f"{changed_path}: expected a record with bank and slots, not {payload!r}",
+            1,
+        )
+    bank_raw = payload.get("bank")
+    if bank_raw not in restore.DESTINATION_BANKS:
+        raise UsageError(
+            f"{changed_path}: bank {bank_raw!r} is not a destination bank "
+            f"({', '.join(restore.DESTINATION_BANKS)})",
+            1,
+        )
+    bank_id = str(bank_raw)
+    slots_raw = payload.get("slots")
+    if not isinstance(slots_raw, list) or not slots_raw:
+        raise UsageError(
+            f"{changed_path}: slots {slots_raw!r} is not a non-empty list "
+            "of slot numbers",
+            1,
+        )
+    bank = banks.bank(bank_id)
+    first = bank.first_number
+    last = first + bank.count - 1
+    slots: list[int] = []
+    for value in slots_raw:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise UsageError(
+                f"{changed_path}: slot {value!r} is not a slot number for {bank_id}",
+                1,
+            )
+        if not first <= value <= last:
+            raise UsageError(
+                f"{changed_path}: slot {value!r} is outside {bank_id} ({first}-{last})",
+                1,
+            )
+        if value in slots:
+            raise UsageError(
+                f"{changed_path}: slot {value!r} is repeated in slots {slots_raw!r}",
+                1,
+            )
+        slots.append(value)
+    return bank_id, tuple(slots)
+
+
+def _check_undo_backup_readable(backup: str) -> None:
+    """Refuse a backup that is not a readable library, naming the error."""
+    try:
+        with snapshot_store(backup) as store:
+            store.list_records()
+    except (ValueError, sqlite3.Error, OSError, RuntimeError) as exc:
+        raise UsageError(f"{backup} is not a readable library: {exc}", 1) from exc
+
+
+def _undo_backup_rows(
+    backup: str, bank_id: str, slots: Sequence[int]
+) -> dict[int, syxdb.SyxRecord]:
+    """Each listed slot's record in the backup, read read-only.
+
+    A slot the backup does not hold for that bank is a refusal, not a
+    silent skip: writing back a subset of what the record lists would
+    leave the run half-undone while looking complete.
+    """
+    try:
+        with snapshot_store(backup) as store:
+            rows = store.list_records()
+    except (ValueError, sqlite3.Error, OSError, RuntimeError) as exc:
+        raise UsageError(f"{backup} is not a readable library: {exc}", 1) from exc
+    by_slot: dict[int, syxdb.SyxRecord] = {}
+    for row in rows:
+        if row.source_label == bank_id and row.source_slot is not None:
+            by_slot.setdefault(row.source_slot, row)
+    result: dict[int, syxdb.SyxRecord] = {}
+    for slot in slots:
+        row = by_slot.get(slot)
+        if row is None:
+            raise UsageError(
+                f"{backup} holds no {bank_id} slot {slot:03d} record; "
+                f"slot {slot} is listed in the changed-slot record but "
+                "cannot be restored from this backup",
+                1,
+            )
+        result[slot] = row
+    return result
+
+
+def _undo_save_path(args: argparse.Namespace) -> str:
+    """Where the undo's own pre-write backup goes: never a file in use."""
+    explicit = getattr(args, "save", None)
+    if explicit:
+        return os.path.abspath(str(explicit))
+    target = _capture_target(args)
+    folder = (
+        tempfile.gettempdir()
+        if target == ":memory:"
+        else os.path.dirname(os.path.abspath(target))
+    )
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return os.path.join(folder, f"rxved-user-banks-{stamp}.db")
+
+
+def _check_undo_save_path(args: argparse.Namespace, path: str, backup: str) -> None:
+    """Refuse an unsafe ``--save`` path, as ``db-load`` checks ``--backup``."""
+    if os.path.abspath(path) == os.path.abspath(_capture_target(args)):
+        raise UsageError(f"{path} is the library itself; a backup must be its own file")
+    if os.path.abspath(path) == os.path.abspath(backup):
+        raise UsageError(
+            f"{path} is the backup being undone from; the undo's own "
+            "backup must be its own file"
+        )
+    if os.path.exists(path):
+        raise UsageError(f"{path} already exists; choose a fresh --save path")
+    folder = os.path.dirname(path) or "."
+    if not os.path.isdir(folder):
+        raise UsageError(f"{folder} is not a directory")
+
+
+def _preflight_undo_load(args: argparse.Namespace) -> None:
+    """Refuse an undo that cannot or must not run, before any port opens.
+
+    The backup and its changed-slot record are read and checked here;
+    without ``--yes`` the refusal names the backup, the bank and the
+    slots, having sent nothing.
+    """
+    backup = str(args.backup)
+    if os.path.isdir(backup):
+        raise UsageError(f"{backup} is a directory, not a library file", 1)
+    if not os.path.exists(backup):
+        raise UsageError(f"{backup} does not exist", 1)
+    _check_undo_backup_readable(backup)
+    bank_id, slots = _read_changed_slots(backup)
+    _undo_backup_rows(backup, bank_id, slots)
+    _probe_existing_target(_capture_target(args))
+    save_path = _undo_save_path(args)
+    _check_undo_save_path(args, save_path, backup)
+    args.undo_bank = bank_id
+    args.undo_slots = slots
+    args.undo_save_path = save_path
+    if not getattr(args, "yes", False):
+        named = ", ".join(f"{slot:03d}" for slot in slots)
+        raise UsageError(
+            f"this writes {backup} back into {bank_id} slot(s) {named}; "
+            f"its own backup would go to {save_path}; nothing has been "
+            "sent. Re-run with --yes.",
+            2,
+        )
+
+
+def _undo_writer_stopped(
+    plan: importplan.LoadPlan,
+    path: str,
+    started: Sequence[int],
+    current_slot: int | None,
+    exc: BaseException,
+    failures_before_current: int = 0,
+) -> int:
+    """Report an undo writer that raised ``KeyboardInterrupt`` instead of returning.
+
+    ``started`` is the tracked list of slots whose writes were started
+    (appended in the caller's progress callback, as in ``_cmd_load``),
+    not a count guessed at from an attempt number: ``writing[:attempted
+    - 1]`` assumed every earlier write in plan order had succeeded, so
+    one earlier failed write overcounted the restored slots by one.
+    ``failures_before_current`` is the progress callback's failure
+    count for the in-flight slot -- the failures already happened
+    *before* it -- so the restored count is the started slots before
+    the in-flight one, minus those failures: only what was actually
+    written. The slot in flight may be half-written, so it is named
+    with the save backup before anything else, and no changed-slot
+    record is written for an undo. A timeout needs no such path here:
+    ``xv.userwrite`` catches it itself and returns an outcome, whose
+    failures :func:`_report_load_outcome` warns about unconditionally,
+    naming this undo's own save backup.
+    """
+    reason = str(exc) or type(exc).__name__
+    ordered = _slots_in_write_order(plan, started)
+    if current_slot is None and not ordered:
+        print(
+            f"interrupted before any write started: {reason}",
+            file=sys.stderr,
+        )
+        print(f"restored 0 of {len(plan.writing)} slot(s)")
+        return 130
+    slot = current_slot if current_slot is not None else ordered[-1]
+    print(f"slot {slot:03d}: {reason}", file=sys.stderr)
+    print(
+        f"WARNING: slot {slot:03d} may be partially overwritten "
+        f"(partially written). Backup: {path}",
+        file=sys.stderr,
+    )
+    completed = [started_slot for started_slot in ordered if started_slot != slot]
+    restored_count = max(len(completed) - failures_before_current, 0)
+    print(f"restored {restored_count} of {len(plan.writing)} slot(s)")
+    return 130
+
+
+def _cmd_undo_load(args: argparse.Namespace, device: Any) -> int:
+    """Write a load run's changed slots back from its backup. **Destructive.**
+
+    An undo is itself a fenced write, like the load it reverses: it
+    overwrites the slots a load changed, so whatever now holds them is
+    backed up first, unconditionally, to the undo's own save file. The
+    fence, in order: ``--yes`` (checked here too, not only in
+    preflight), pace, that backup, the plan against the snapshot the
+    backup provides, the plan printed in full, then the writes verified
+    block by block by read-back inside :func:`xv.userwrite.write`.
+
+    Anything the undo refuses -- a missing or malformed changed-slot
+    record, a slot the backup does not hold, a plan with a refused step
+    or no writing step -- is refused before the first DT1 is sent. The
+    steps are built with :func:`xv.importplan.plan_map`, the planner a
+    load uses, so an undo is validated by that one path (kind and bank
+    match, slot range, width, seven-bit) rather than a second
+    hand-rolled check. No ``.changed.json`` is written for the undo.
+    A failed write -- a timeout included, which ``xv.userwrite`` returns
+    as an outcome rather than raising -- is warned about by name by
+    :func:`_report_load_outcome`, naming this undo's own save backup, so
+    a slot whose write was started is never left silently half-written.
+    """
+    if not getattr(args, "yes", False):
+        raise UsageError("undo requires --yes; nothing has been sent", 2)
+    if device is None:
+        print("error: undo needs a device (or --demo)", file=sys.stderr)
+        return 1
+    backup = str(args.backup)
+    _apply_load_pace(device, args)
+    cached_save = getattr(args, "undo_save_path", None)
+    save_path = (
+        str(cached_save)
+        if isinstance(cached_save, str) and cached_save
+        else _undo_save_path(args)
+    )
+    _check_undo_save_path(args, save_path, backup)
+    args.undo_save_path = save_path
+    count, backup_outcome = _backup_user_banks(device, save_path)
+    print(f"backed up {count} user-bank record(s) to {save_path}")
+    bank_id, slots = _read_changed_slots(backup)
+    rows = _undo_backup_rows(backup, bank_id, slots)
+    items: list[importplan.SourceItem] = []
+    for slot in slots:
+        row = rows[slot]
+        items.append(
+            _load_item(
+                bytes(row.record),
+                row.kind,
+                row.source_label or bank_id,
+                row.source_slot,
+            )
+        )
+    snapshot = _destination_snapshot(backup_outcome, bank_id)
+    try:
+        plan = importplan.plan_map(
+            items,
+            bank_id,
+            [(index, slot) for index, slot in enumerate(slots)],
+            snapshot=snapshot,
+        )
+    except ValueError as exc:
+        raise UsageError(str(exc), 1) from exc
+    if plan.refused or not plan.writing:
+        _print_load_plan(plan)
+        if plan.refused:
+            detail = "; ".join(
+                f"slot {step.slot:03d} refused: {step.reason}" for step in plan.refused
+            )
+            raise UsageError(f"undo refused; nothing was written: {detail}", 1)
+        named = ", ".join(f"{slot:03d}" for slot in slots)
+        raise UsageError(
+            f"undo refused; nothing was written: {bank_id} slot(s) {named} "
+            "already hold the backed-up record(s), so there is no "
+            "writing step",
+            1,
+        )
+    _print_load_plan(plan)
+    started_slots: list[int] = []
+    current_slot: int | None = None
+    failures_before_current = 0
+
+    def progress(
+        step: importplan.Step, count: int, planned: int, failures: int
+    ) -> None:
+        nonlocal current_slot, failures_before_current
+        started_slots.append(step.slot)
+        current_slot = step.slot
+        failures_before_current = failures
+        line = render.progress(f"{step.bank_id} {step.slot:03d}", count, planned)
+        if failures:
+            line += f"  failed {failures}"
+        print(line, end="", file=sys.stderr, flush=True)
+
+    try:
+        outcome = userwrite.write(device, plan.steps, progress=progress)
+    except KeyboardInterrupt as exc:
+        print("", file=sys.stderr)
+        return _undo_writer_stopped(
+            plan,
+            save_path,
+            started_slots,
+            current_slot,
+            exc,
+            failures_before_current,
+        )
+    print("", file=sys.stderr)
+    _report_load_outcome(outcome, save_path)
+    print(f"restored {len(outcome.written)} of {outcome.planned} slot(s)")
+    if outcome.interrupted:
+        return 130
+    return 0 if outcome.clean else 1
+
+
 # --- registration ------------------------------------------------------------
 
 
@@ -1231,7 +2064,7 @@ def _add_gap_flag(sp: argparse.ArgumentParser, what: str) -> None:
 
 
 def register(sub: Any) -> None:
-    """Add the ten ``db-*`` commands to the CLI's subparsers."""
+    """Add the twelve ``db-*`` commands to the CLI's subparsers."""
     sp = sub.add_parser("db-import", help="import SysEx records into the library")
     add_import_flags(sp, files=True)
     sp.set_defaults(handler=_cmd_import)
@@ -1359,6 +2192,94 @@ def register(sub: Any) -> None:
     _add_gap_flag(sp, "the conversion")
     sp.set_defaults(handler=_cmd_jv_import, needs_device=True)
 
+    sp = sub.add_parser(
+        "db-load",
+        help="write a planned batch of records into a user bank (overwrites it)",
+    )
+    syxdb.add_cli(sp, selection=False, policy=False, dry_run=False)
+    source = sp.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--file",
+        default=None,
+        metavar="PATH",
+        help="a file to take the records from instead of the library",
+    )
+    source.add_argument(
+        "--id",
+        type=int,
+        action="append",
+        default=[],
+        metavar="N",
+        help="a library row to load; repeat for more than one",
+    )
+    sp.add_argument(
+        "--record",
+        type=int,
+        action="append",
+        default=[],
+        metavar="N",
+        help="which record(s) of --file to load, 1-based; repeat for more "
+        "(default: all)",
+    )
+    sp.add_argument(
+        "--bank",
+        choices=list(restore.DESTINATION_BANKS),
+        required=True,
+        help="the user bank to overwrite",
+    )
+    mode = sp.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--whole",
+        action="store_true",
+        help="load the chosen records into slots 1..N, in order",
+    )
+    mode.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        metavar="SRC:DST",
+        help="load chosen source record SRC (1-based) into slot DST; repeat for more",
+    )
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm the overwrite; without it nothing is sent",
+    )
+    _add_gap_flag(sp, "the load")
+    sp.add_argument(
+        "--backup",
+        default=None,
+        metavar="PATH",
+        help="where the full user-bank backup is written "
+        "(default: beside the library, stamped)",
+    )
+    sp.set_defaults(handler=_cmd_load, needs_device=True)
+
+    sp = sub.add_parser(
+        "db-undo-load",
+        help="write a load run's changed slots back from its backup",
+    )
+    syxdb.add_cli(sp, selection=False, policy=False, dry_run=False)
+    sp.add_argument(
+        "backup",
+        metavar="BACKUP",
+        help="the backup file a db-load run wrote",
+    )
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm the overwrite; without it nothing is sent",
+    )
+    _add_gap_flag(sp, "the undo")
+    sp.add_argument(
+        "--save",
+        default=None,
+        metavar="PATH",
+        help="where the undo's own full user-bank backup is written "
+        "before anything is sent (default: beside the library, stamped)",
+    )
+    sp.set_defaults(handler=_cmd_undo_load, needs_device=True)
+
 
 # --- preflight and dispatch --------------------------------------------------
 
@@ -1366,7 +2287,13 @@ def register(sub: Any) -> None:
 def preflight(args: argparse.Namespace) -> None:
     """Everything that can be refused before a port or library is opened."""
     command = args.command
-    if command in ("db-capture", "db-restore", "db-jv-import"):
+    if command in (
+        "db-capture",
+        "db-restore",
+        "db-jv-import",
+        "db-load",
+        "db-undo-load",
+    ):
         gap = getattr(args, "gap", None)
         if gap is not None and not 0 <= gap <= 5:
             raise UsageError(f"--gap is 0-5 seconds, not {gap}")
@@ -1390,6 +2317,10 @@ def preflight(args: argparse.Namespace) -> None:
             raise UsageError(str(exc)) from exc
     elif command == "db-jv-import":
         _preflight_jv_import(args)
+    elif command == "db-load":
+        _preflight_load(args)
+    elif command == "db-undo-load":
+        _preflight_undo_load(args)
     elif command == "db-import":
         for path in args.file:
             if os.path.isdir(path):

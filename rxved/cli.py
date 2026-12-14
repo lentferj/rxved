@@ -1423,6 +1423,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command in _OFFLINE:
         try:
             result = _COMMANDS[args.command](None, args)
+        except dbcli.UsageError as exc:
+            # UsageError is a ValueError carrying its own status, so this
+            # specific catch must come before the generic tuple below --
+            # otherwise a usage refusal raised inside a handler exits 1.
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(exc.status)
         except (LookupError, ValueError, OSError) as exc:
             sys.exit(f"error: {exc}")
         return int(result or 0)
@@ -1441,6 +1447,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         result = _COMMANDS[args.command](bridge, args)
+    except dbcli.UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(exc.status)
     except (LookupError, TimeoutError, ValueError, RuntimeError) as exc:
         sys.exit(f"error: {exc}")
     finally:

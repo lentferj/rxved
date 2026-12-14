@@ -37,6 +37,7 @@ from xv.bridge import DEFAULT_TIMEOUT, DeviceError
 
 _Address = tuple[int, int, int, int]
 _Hook = Callable[[int, str, _Address], None]
+_NameHook = Callable[[int, str, int], None]
 
 
 def _body(kind: str, base: _Address) -> bytes:
@@ -143,6 +144,53 @@ class _FakeDevice:
             self.partial_bodies.append(_body(kind, base)[:10])
             raise failure
         return _body(kind, base)
+
+
+class _FakeNameDevice:
+    """Records every name read, its number and its lock; can fail or hook.
+
+    Mirrors ``_FakeDevice``: ``fail`` and ``hook`` are keyed by 0-based
+    name-read ordinal, and a lock handed in is entered around the read,
+    as the real bridge enters it inside ``user_*_name``. The names it
+    returns are invented and padded with trailing spaces, so a reader
+    that forgets to strip is caught.
+    """
+
+    def __init__(
+        self,
+        *,
+        fail: dict[int, BaseException] | None = None,
+        hook: _NameHook | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, int, float, Any]] = []
+        self.call_names: list[str] = []
+        self.lock_ids: list[int] = []
+        self._fail = fail or {}
+        self._hook = hook
+
+    def user_patch_name(self, number: int, *, timeout: float, lock: Any) -> str:
+        return self._name("user_patch_name", number, timeout=timeout, lock=lock)
+
+    def user_rhythm_name(self, number: int, *, timeout: float, lock: Any) -> str:
+        return self._name("user_rhythm_name", number, timeout=timeout, lock=lock)
+
+    def _name(self, method: str, number: int, *, timeout: float, lock: Any) -> str:
+        ordinal = len(self.calls)
+        self.calls.append((method, number, timeout, lock))
+        self.call_names.append(method)
+        self.lock_ids.append(id(lock))
+        if lock is None:
+            return self._produce(ordinal, method, number)
+        with lock:
+            return self._produce(ordinal, method, number)
+
+    def _produce(self, ordinal: int, method: str, number: int) -> str:
+        if self._hook is not None:
+            self._hook(ordinal, method, number)
+        failure = self._fail.get(ordinal)
+        if failure is not None:
+            raise failure
+        return f"Invented{number:03d}   "
 
 
 class TestSelection:
@@ -499,3 +547,180 @@ class TestProgressAndProvenance:
             layouts.LAYOUTS["rhythm"].total,
             layouts.LAYOUTS["performance"].total,
         ]
+
+
+class TestReadNames:
+    def test_complete_user_bank_reads_all_128_names_stripped(self) -> None:
+        device = _FakeNameDevice()
+        outcome = cap.read_names(device, "USER")
+        assert outcome.complete
+        assert outcome.planned == 128
+        assert outcome.attempted == 128
+        assert not outcome.cancelled
+        assert outcome.failures == ()
+        assert outcome.unattempted == ()
+        assert list(outcome.names) == list(range(1, 129))
+        assert outcome.names[1] == "Invented001"
+        assert outcome.names[128] == "Invented128"
+        assert all(name == name.rstrip() for name in outcome.names.values())
+        assert device.call_names == ["user_patch_name"] * 128
+        assert [call[1] for call in device.calls] == list(range(1, 129))
+        assert [call[2] for call in device.calls] == [DEFAULT_TIMEOUT] * 128
+        assert [call[3] for call in device.calls] == [None] * 128
+
+    def test_complete_rhythm_bank_reads_all_4_names(self) -> None:
+        device = _FakeNameDevice()
+        outcome = cap.read_names(device, "R-USER")
+        assert outcome.complete
+        assert outcome.planned == 4
+        assert outcome.attempted == 4
+        assert list(outcome.names) == [1, 2, 3, 4]
+        assert outcome.names[4] == "Invented004"
+        assert device.call_names == ["user_rhythm_name"] * 4
+        assert [call[1] for call in device.calls] == [1, 2, 3, 4]
+
+    def test_the_display_number_and_the_lock_object_are_handed_over(
+        self,
+    ) -> None:
+        device = _FakeNameDevice()
+        lock = _TrackingLock()
+        outcome = cap.read_names(device, "R-USER", lock=lock)
+        assert outcome.complete
+        # 1-based display numbers, never program changes (0-based).
+        assert [call[1] for call in device.calls] == [1, 2, 3, 4]
+        assert all(call[3] is lock for call in device.calls)
+        assert device.lock_ids == [id(lock)] * 4
+        assert lock.enters == 4
+        assert lock.exits == 4
+
+    def test_timeout_on_slot_5_abandons_the_rest_of_the_bank(self) -> None:
+        device = _FakeNameDevice(fail={4: TimeoutError("invented silence")})
+        seen: list[tuple[banks.Slot, int, int, int, int]] = []
+
+        def progress(
+            slot: banks.Slot,
+            attempted: int,
+            planned: int,
+            failures: int,
+            unattempted: int,
+        ) -> None:
+            seen.append((slot, attempted, planned, failures, unattempted))
+
+        outcome = cap.read_names(device, "USER", progress=progress)
+        assert not outcome.complete
+        assert not outcome.cancelled
+        assert outcome.planned == 128
+        assert outcome.attempted == 5
+        assert list(outcome.names) == [1, 2, 3, 4]
+        assert [failure.slot for failure in outcome.failures] == [banks.slot("USER", 5)]
+        assert outcome.failures[0].reason == "invented silence"
+        assert outcome.unattempted == tuple(banks.slots("USER")[5:])
+        assert [call[1] for call in device.calls] == [1, 2, 3, 4, 5]
+        # Progress is called before each request made, and for no other slot.
+        assert [entry[0].number for entry in seen] == [1, 2, 3, 4, 5]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            m.XvChecksumError("invented bad checksum"),
+            DeviceError("invented short block"),
+            OSError("invented port gone"),
+        ],
+    )
+    def test_one_bad_slot_fails_and_the_rest_are_read(
+        self, failure: BaseException
+    ) -> None:
+        device = _FakeNameDevice(fail={1: failure})
+        outcome = cap.read_names(device, "R-USER")
+        assert not outcome.complete
+        assert outcome.attempted == 4
+        assert list(outcome.names) == [1, 3, 4]
+        assert [item.slot.number for item in outcome.failures] == [2]
+        assert outcome.failures[0].reason == str(failure)
+        assert outcome.unattempted == ()
+        assert not outcome.cancelled
+
+    def test_programming_errors_propagate(self) -> None:
+        device = _FakeNameDevice(fail={0: RuntimeError("invented bug")})
+        with pytest.raises(RuntimeError, match="invented bug"):
+            cap.read_names(device, "R-USER")
+
+    def test_cancel_before_the_first_request_attempts_nothing(self) -> None:
+        event = threading.Event()
+        event.set()
+        device = _FakeNameDevice()
+        seen: list[tuple[banks.Slot, int, int, int, int]] = []
+        outcome = cap.read_names(device, "R-USER", cancel=event, progress=seen.append)
+        assert outcome.cancelled
+        assert not outcome.complete
+        assert outcome.attempted == 0
+        assert outcome.planned == 4
+        assert outcome.names == {}
+        assert outcome.failures == ()
+        assert outcome.unattempted == tuple(banks.slots("R-USER"))
+        assert device.calls == []
+        assert seen == []
+
+    def test_cancel_during_a_request_discards_that_name(self) -> None:
+        event = threading.Event()
+
+        def hook(ordinal: int, _method: str, _number: int) -> None:
+            if ordinal == 1:
+                event.set()
+
+        device = _FakeNameDevice(hook=hook)
+        outcome = cap.read_names(device, "R-USER", cancel=event)
+        assert outcome.cancelled
+        assert not outcome.complete
+        assert outcome.attempted == 2
+        assert list(outcome.names) == [1]
+        assert outcome.failures == ()
+        assert outcome.unattempted == tuple(banks.slots("R-USER")[2:])
+        assert len(device.calls) == 2
+
+    def test_cancel_during_the_last_request_still_cancels(self) -> None:
+        event = threading.Event()
+
+        def hook(ordinal: int, _method: str, _number: int) -> None:
+            if ordinal == 3:
+                event.set()
+
+        device = _FakeNameDevice(hook=hook)
+        outcome = cap.read_names(device, "R-USER", cancel=event)
+        assert outcome.cancelled
+        assert not outcome.complete
+        assert outcome.attempted == 4
+        assert list(outcome.names) == [1, 2, 3]
+        assert outcome.unattempted == ()
+        assert outcome.failures == ()
+
+    def test_progress_carries_attempted_failure_and_unattempted_counts(
+        self,
+    ) -> None:
+        device = _FakeNameDevice(fail={1: DeviceError("invented short block")})
+        seen: list[tuple[int, int, int, int, int]] = []
+
+        def progress(
+            slot: banks.Slot,
+            attempted: int,
+            planned: int,
+            failures: int,
+            unattempted: int,
+        ) -> None:
+            seen.append((slot.number, attempted, planned, failures, unattempted))
+
+        outcome = cap.read_names(device, "R-USER", progress=progress)
+        assert outcome.attempted == 4
+        assert seen == [
+            (1, 1, 4, 0, 0),
+            (2, 2, 4, 0, 0),
+            (3, 3, 4, 1, 0),
+            (4, 4, 4, 1, 0),
+        ]
+
+    @pytest.mark.parametrize("bank_id", ["P-USER", "A"])
+    def test_a_bank_with_no_names_reader_is_refused(self, bank_id: str) -> None:
+        device = _FakeNameDevice()
+        with pytest.raises(ValueError, match="accepted banks are USER, R-USER"):
+            cap.read_names(device, bank_id)
+        assert device.calls == []

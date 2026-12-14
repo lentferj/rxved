@@ -199,21 +199,33 @@ class DemoBridge:
 
     # --- reads --------------------------------------------------------------
 
-    def user_patch_name(self, number: int, *, timeout=None) -> str:
+    def user_patch_name(self, number: int, *, timeout=None, lock=None) -> str:
         if not 1 <= number <= 128:
             raise ValueError(f"user patch number {number} is outside 1-128")
+        if lock is not None:
+            with lock:
+                self._tick()
+                return _demo_name("USER", number)
         self._tick()
         return _demo_name("USER", number)
 
-    def user_performance_name(self, number: int, *, timeout=None) -> str:
+    def user_performance_name(self, number: int, *, timeout=None, lock=None) -> str:
         if not 1 <= number <= 64:
             raise ValueError(f"user performance {number} is outside 1-64")
+        if lock is not None:
+            with lock:
+                self._tick()
+                return _demo_name("P-USER", number)
         self._tick()
         return _demo_name("P-USER", number)
 
-    def user_rhythm_name(self, number: int, *, timeout=None) -> str:
+    def user_rhythm_name(self, number: int, *, timeout=None, lock=None) -> str:
         if not 1 <= number <= 4:
             raise ValueError(f"user rhythm {number} is outside 1-4")
+        if lock is not None:
+            with lock:
+                self._tick()
+                return _demo_name("R-USER", number)
         self._tick()
         return _demo_name("R-USER", number)
 

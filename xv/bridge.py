@@ -2575,26 +2575,55 @@ class XvBridge:
         self.channels = channels
         return state
 
-    def user_patch_name(self, number: int, *, timeout: Optional[float] = None) -> str:
-        """The name stored in User Patch ``number`` (1-128), read live."""
-        data = self.request(
-            m.user_patch_address(number), m.PATCH_NAME_LEN, timeout=timeout
-        )
+    def user_patch_name(
+        self, number: int, *, timeout: Optional[float] = None, lock=None
+    ) -> str:
+        """The name stored in User Patch ``number`` (1-128), read live.
+
+        When ``lock`` is given it is held around the one request, so a
+        shutdown can step in between requests but never inside one.
+        """
+        if lock is not None:
+            with lock:
+                data = self.request(
+                    m.user_patch_address(number), m.PATCH_NAME_LEN, timeout=timeout
+                )
+        else:
+            data = self.request(
+                m.user_patch_address(number), m.PATCH_NAME_LEN, timeout=timeout
+            )
         return m.decode_name(data[: m.PATCH_NAME_LEN])
 
     def user_performance_name(
-        self, number: int, *, timeout: Optional[float] = None
+        self, number: int, *, timeout: Optional[float] = None, lock=None
     ) -> str:
-        """The name stored in User Performance ``number`` (1-64)."""
-        data = self.request(
-            m.user_performance_address(number),
-            m.PERFORMANCE_NAME_LEN,
-            timeout=timeout,
-        )
+        """The name stored in User Performance ``number`` (1-64).
+
+        When ``lock`` is given it is held around the one request, so a
+        shutdown can step in between requests but never inside one.
+        """
+        if lock is not None:
+            with lock:
+                data = self.request(
+                    m.user_performance_address(number),
+                    m.PERFORMANCE_NAME_LEN,
+                    timeout=timeout,
+                )
+        else:
+            data = self.request(
+                m.user_performance_address(number),
+                m.PERFORMANCE_NAME_LEN,
+                timeout=timeout,
+            )
         return m.decode_name(data[: m.PERFORMANCE_NAME_LEN])
 
-    def user_rhythm_name(self, number: int, *, timeout: Optional[float] = None) -> str:
+    def user_rhythm_name(
+        self, number: int, *, timeout: Optional[float] = None, lock=None
+    ) -> str:
         """The name stored in User Rhythm ``number`` (1-4), read live.
+
+        When ``lock`` is given it is held around the one request, so a
+        shutdown can step in between requests but never inside one.
 
         Read at the base address, like patches and performances, with **no**
         Rhythm Common offset added. This one used to add `OFF_RHYTHM_COMMON`
@@ -2611,11 +2640,19 @@ class XvBridge:
         user-rhythm base already points at one, which is why
         `OFF_RHYTHM_COMMON` is zero.
         """
-        data = self.request(
-            m.address_add(m.user_rhythm_address(number), m.OFF_RHYTHM_COMMON),
-            m.RHYTHM_NAME_LEN,
-            timeout=timeout,
-        )
+        if lock is not None:
+            with lock:
+                data = self.request(
+                    m.address_add(m.user_rhythm_address(number), m.OFF_RHYTHM_COMMON),
+                    m.RHYTHM_NAME_LEN,
+                    timeout=timeout,
+                )
+        else:
+            data = self.request(
+                m.address_add(m.user_rhythm_address(number), m.OFF_RHYTHM_COMMON),
+                m.RHYTHM_NAME_LEN,
+                timeout=timeout,
+            )
         return m.decode_name(data[: m.RHYTHM_NAME_LEN])
 
     def temporary_patch_name(self, *, timeout: Optional[float] = None) -> str:

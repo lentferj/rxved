@@ -27,6 +27,11 @@ are whatever ``read_record`` handed back, addressed from the record bases
 in :mod:`xv.messages`; validating a body's width is the bridge's job (it
 raises on a short block), and the store's job when the bytes are staged.
 
+A name is one request per slot, where a body is nine or more, so
+:func:`read_names` exists for callers that only need names -- the load
+flow that shows what a bank currently holds -- without paying for whole
+records they will throw away.
+
 Only ``USER``, ``R-USER`` and ``P-USER`` can be captured this way. Preset
 and SRX banks have no parameter-map addresses: reading one would mean
 selecting it and reading the temporary area, which plays the instrument,
@@ -70,12 +75,17 @@ __all__ = [
     "CaptureFailure",
     "CaptureOutcome",
     "CapturedRecord",
+    "NamesOutcome",
     "capture",
+    "read_names",
     "selection",
 ]
 
 #: The banks with parameter-map addresses a silent sweep can read.
 CAPTURABLE_BANKS: tuple[str, ...] = ("USER", "R-USER", "P-USER")
+
+#: The banks whose names :func:`read_names` can read, one request per slot.
+_NAME_BANKS: tuple[str, ...] = ("USER", "R-USER")
 
 #: Why the other banks are refused, in one sentence. Kept as a constant
 #: because the capture refusal in the UI and CLI repeats it.
@@ -119,6 +129,18 @@ class _RecordDevice(Protocol):
     ) -> bytes: ...
 
 
+class _NameDevice(Protocol):
+    """What a names reader asks of a device: the two user name reads."""
+
+    def user_patch_name(
+        self, number: int, *, timeout: float, lock: _LockLike | None
+    ) -> str: ...
+
+    def user_rhythm_name(
+        self, number: int, *, timeout: float, lock: _LockLike | None
+    ) -> str: ...
+
+
 @dataclass(frozen=True)
 class CapturedRecord:
     """One record body and the slot it was read from."""
@@ -145,6 +167,28 @@ class CaptureOutcome:
     planned: int
     attempted: int
     unattempted: tuple[banks.Slot, ...]
+
+
+@dataclass(frozen=True)
+class NamesOutcome:
+    """What a names read did, including what it never attempted."""
+
+    names: dict[int, str]
+    failures: tuple[CaptureFailure, ...]
+    unattempted: tuple[banks.Slot, ...]
+    cancelled: bool
+    planned: int
+    attempted: int
+
+    @property
+    def complete(self) -> bool:
+        """Whether every planned slot yielded a name, with nothing amiss."""
+        return (
+            not self.failures
+            and not self.unattempted
+            and not self.cancelled
+            and len(self.names) == self.planned
+        )
 
 
 def _ordered_banks(bank_ids: Sequence[str]) -> list[str]:
@@ -232,6 +276,15 @@ class _ReadOutcome:
     abandon_bank: bool
 
 
+@dataclass(frozen=True)
+class _NameReadOutcome:
+    """One slot's result: a name, a failure, or both absent on success."""
+
+    name: str | None
+    failure: CaptureFailure | None
+    abandon_bank: bool
+
+
 def _record_base(slot: banks.Slot) -> messages.Address:
     """The record base for one capturable slot, by display number."""
     builder = _BASE_FOR_BANK.get(slot.bank_id)
@@ -267,6 +320,38 @@ def _read_slot(
     except (messages.XvChecksumError, DeviceError, OSError) as exc:
         return _ReadOutcome(None, CaptureFailure(slot, _reason(exc)), False)
     return _ReadOutcome(CapturedRecord(slot, bytes(body)), None, False)
+
+
+def _read_name(
+    device: _NameDevice,
+    slot: banks.Slot,
+    *,
+    lock: _LockLike | None,
+    timeout: float,
+) -> _NameReadOutcome:
+    """Read one slot's name, turning every expected failure into an outcome.
+
+    The failure split is :func:`_read_slot`'s: a timeout abandons the
+    rest of the bank, while a bad checksum, a device error and a plain
+    transport error fail this slot only. Anything else is a programming
+    error and propagates. The number handed to the device is the slot's
+    1-based display number, never its program change.
+    """
+    try:
+        if slot.bank_id == "USER":
+            raw = device.user_patch_name(slot.number, timeout=timeout, lock=lock)
+        elif slot.bank_id == "R-USER":
+            raw = device.user_rhythm_name(slot.number, timeout=timeout, lock=lock)
+        else:
+            raise ValueError(
+                f"bank {slot.bank_id!r} has no names-only reader; "
+                f"accepted banks are {', '.join(_NAME_BANKS)}"
+            )
+    except TimeoutError as exc:
+        return _NameReadOutcome(None, CaptureFailure(slot, _reason(exc)), True)
+    except (messages.XvChecksumError, DeviceError, OSError) as exc:
+        return _NameReadOutcome(None, CaptureFailure(slot, _reason(exc)), False)
+    return _NameReadOutcome(raw.rstrip(), None, False)
 
 
 def capture(
@@ -343,4 +428,85 @@ def capture(
         planned=planned,
         attempted=attempted,
         unattempted=tuple(unattempted),
+    )
+
+
+def read_names(
+    device: _NameDevice,
+    bank_id: str,
+    *,
+    cancel: threading.Event | None = None,
+    closing: Callable[[], bool] | None = None,
+    progress: Callable[[banks.Slot, int, int, int, int], None] | None = None,
+    lock: _LockLike | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> NamesOutcome:
+    """Read every name in ``bank_id`` from ``device``, silently.
+
+    One request per slot -- the device's ``user_patch_name`` for
+    ``USER``, its ``user_rhythm_name`` for ``R-USER`` -- at the slot's
+    1-based display number, never its program change, with the caller's
+    ``lock`` and ``timeout`` handed through unchanged on every request.
+    ``names`` maps that display number to the name read, right-stripped;
+    ``attempted`` counts requests actually made and ``planned`` is the
+    bank's slot count, so slots that were never requested are named in
+    ``unattempted`` and a partial read cannot look complete.
+
+    Only ``USER`` and ``R-USER`` are accepted; anything else -- ``P-USER``
+    included -- raises :class:`ValueError` naming the accepted banks.
+
+    Cancellation, failure and progress semantics are :func:`capture`'s,
+    unchanged: ``cancel`` and ``closing()`` are checked before each
+    request and again after the in-flight one, so a cancel set during
+    the last request still reports cancelled and discards that name; a
+    timeout fails its slot and abandons the rest of the bank to
+    ``unattempted``, because a unit that has gone silent must not be
+    pushed further; checksum, device and transport failures fail one
+    slot and the read carries on. Programming errors propagate.
+
+    ``progress(slot, attempted, planned, failures, unattempted)`` is
+    called before each request, with the counts so far, in the same
+    meaning as :func:`capture`'s.
+    """
+    if bank_id not in _NAME_BANKS:
+        raise ValueError(
+            f"bank {bank_id!r} has no names-only reader; "
+            f"accepted banks are {', '.join(_NAME_BANKS)}"
+        )
+    planned_slots = tuple(banks.slots(bank_id))
+    planned = len(planned_slots)
+    names: dict[int, str] = {}
+    failures: list[CaptureFailure] = []
+    unattempted: list[banks.Slot] = []
+    attempted = 0
+    cancelled = False
+
+    for position, slot in enumerate(planned_slots):
+        if _stopped(cancel, closing):
+            cancelled = True
+            unattempted.extend(planned_slots[position:])
+            break
+        attempted += 1
+        if progress is not None:
+            progress(slot, attempted, planned, len(failures), len(unattempted))
+        outcome = _read_name(device, slot, lock=lock, timeout=timeout)
+        if outcome.failure is not None:
+            failures.append(outcome.failure)
+        if _stopped(cancel, closing):
+            cancelled = True
+            unattempted.extend(planned_slots[position + 1 :])
+            break
+        if outcome.abandon_bank:
+            unattempted.extend(planned_slots[position + 1 :])
+            break
+        if outcome.name is not None:
+            names[slot.number] = outcome.name
+
+    return NamesOutcome(
+        names=names,
+        failures=tuple(failures),
+        unattempted=tuple(unattempted),
+        cancelled=cancelled,
+        planned=planned,
+        attempted=attempted,
     )

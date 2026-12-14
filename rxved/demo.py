@@ -514,16 +514,31 @@ class DemoBridge:
         self._tick()
 
     def write_record_blocks(
-        self, kind, base, body, *, on_progress=None, verify=True, timeout=None
+        self,
+        kind,
+        base,
+        body,
+        *,
+        on_progress=None,
+        verify=True,
+        timeout=None,
+        lock=None,
     ):
         """Keep a written record, so a demo restore reads back what it sent."""
         from xv.records import validate_record
 
         if kind not in layouts.LAYOUTS:
             raise ValueError(f"unknown record kind: {kind!r}")
-        self._records[(kind, tuple(base))] = validate_record(bytes(body), kind)
-        self.record_writes.append((kind, tuple(base)))
-        self._tick()
+        data = validate_record(bytes(body), kind)
+        if lock is not None:
+            with lock:
+                self._records[(kind, tuple(base))] = data
+                self.record_writes.append((kind, tuple(base)))
+                self._tick()
+        else:
+            self._records[(kind, tuple(base))] = data
+            self.record_writes.append((kind, tuple(base)))
+            self._tick()
         layout = layouts.LAYOUTS[kind]
         if on_progress is not None:
             for i in range(1, len(layout.blocks) + 1):

@@ -1734,6 +1734,7 @@ class XvBridge:
         on_progress: Optional[Callable[[int, int], None]] = None,
         verify: bool = True,
         timeout: Optional[float] = None,
+        lock=None,
     ) -> List[str]:
         """Write one whole patch or rhythm record into a user slot.
 
@@ -1743,10 +1744,17 @@ class XvBridge:
         ``rxvcli db-restore`` does that unconditionally and refuses to send
         anything if it cannot.
 
+        ``lock``, when given, is the caller's own lock, taken around its
+        own writes: it is held around each block's send and its read-back
+        -- never across blocks, so a shutdown can step in between blocks
+        but never inside one -- and it is what keeps a sweep from being
+        interleaved with another bridge user's requests. Without a lock
+        the sends go out exactly as they do today.
+
         Returns the labels of blocks that did **not** read back identical.
         Verification is per block and by comparison, never by trusting the
-        send: DT1 is unacknowledged, so a read-back is the only evidence a
-        write landed.
+        send: a write is unacknowledged, so the read-back is the only
+        evidence a write landed.
 
         Refused outright: a kind with another writer (a performance), and
         any base that is not an exact record base of a user bank -- the
@@ -1779,12 +1787,22 @@ class XvBridge:
             payload = data[offset : offset + block.size]
             offset += block.size
             address = m.address_add(record_base, block.offset)
-            self._send(m.dt1(address, payload, device=self.device_id))
-            time.sleep(SEND_GAP)
-            if verify:
-                back = self.request(address, block.size, timeout=timeout)
-                if bytes(back) != payload:
-                    mismatched.append(block.label)
+
+            def send_and_verify(block_label, block_address, block_payload) -> None:
+                self._send(m.dt1(block_address, block_payload, device=self.device_id))
+                time.sleep(SEND_GAP)
+                if verify:
+                    back = self.request(
+                        block_address, len(block_payload), timeout=timeout
+                    )
+                    if bytes(back) != block_payload:
+                        mismatched.append(block_label)
+
+            if lock is not None:
+                with lock:
+                    send_and_verify(block.label, address, payload)
+            else:
+                send_and_verify(block.label, address, payload)
             if on_progress is not None:
                 on_progress(index, total)
         return mismatched

@@ -37,8 +37,18 @@ class CountingLock:
 class FakeBridge(b.XvBridge):
     def __init__(self, *, short=None, checksum=None):
         self._requests = []
+        self._sent = []
+        self._written = {}
+        self.device_id = m.DEFAULT_DEVICE_ID
         self.short = set(short or ())
         self.checksum = set(checksum or ())
+
+    def _send(self, frame):
+        frame = bytes(frame)
+        self._sent.append(frame)
+        parsed = m.parse_dt1(frame)
+        if parsed is not None:
+            self._written[tuple(parsed.address)] = bytes(parsed.data)
 
     def request(self, address, size, *, timeout=None):
         addr = tuple(address)
@@ -49,6 +59,8 @@ class FakeBridge(b.XvBridge):
             )
         if addr in self.short:
             return bytes(size - 1 if size > 0 else 0)
+        if addr in self._written:
+            return bytes(self._written[addr][:size])
         seed = sum(addr) & 0x7F
         return bytes((seed + i) & 0x7F for i in range(size))
 
@@ -59,6 +71,11 @@ def _expected_for(blocks_with_addr):
         seed = sum(addr) & 0x7F
         out.extend((seed + i) & 0x7F for i in range(size))
     return bytes(out)
+
+
+def _patch_body() -> bytes:
+    total = layouts.LAYOUTS["patch"].total
+    return bytes(i & 0x7F for i in range(total))
 
 
 def test_xv_read_record_canonical_order_and_lock():
@@ -123,6 +140,48 @@ def test_xv_read_record_unknown_kind_refused():
     assert lock.enters == 0
 
 
+def test_xv_write_record_blocks_holds_lock_once_per_block():
+    bridge = FakeBridge()
+    lock = CountingLock()
+    base = (0x30, 0, 0, 0)
+    kind = "patch"
+    body = _patch_body()
+    result = bridge.write_record_blocks(kind, base, body, lock=lock)
+
+    layout = layouts.LAYOUTS[kind]
+    expected_addrs = [
+        tuple(m.address_add(base, block.offset)) for block in layout.blocks
+    ]
+    assert lock.enters == len(layout.blocks)
+    assert lock.exits == len(layout.blocks)
+    assert len(bridge._sent) == len(layout.blocks)
+    sent_addrs = []
+    for frame in bridge._sent:
+        parsed = m.parse_dt1(frame)
+        assert parsed is not None
+        sent_addrs.append(tuple(parsed.address))
+    assert sent_addrs == expected_addrs
+    assert [r[0] for r in bridge._requests] == expected_addrs
+    assert result == []
+    plain = FakeBridge()
+    assert plain.write_record_blocks(kind, base, body) == result
+
+
+def test_xv_write_record_blocks_without_lock_still_works():
+    bridge = FakeBridge()
+    base = (0x30, 0, 0, 0)
+    kind = "patch"
+    result = bridge.write_record_blocks(kind, base, _patch_body())
+
+    layout = layouts.LAYOUTS[kind]
+    expected_addrs = [
+        tuple(m.address_add(base, block.offset)) for block in layout.blocks
+    ]
+    assert result == []
+    assert len(bridge._sent) == len(layout.blocks)
+    assert [r[0] for r in bridge._requests] == expected_addrs
+
+
 def test_demo_read_record_deterministic_and_equal():
     base = (0x30, 0, 0, 0)
     a = demo_mod.DemoBridge().read_record("patch", base)
@@ -174,3 +233,15 @@ def test_demo_performance_record_puts_a_name_in_the_common_block():
     record = bridge.read_record("performance", (0x20, 0, 0, 0))
     name = record[:12].decode("ascii", errors="replace")
     assert any(char.isalpha() for char in name), name
+
+
+def test_demo_write_record_blocks_honours_lock():
+    bridge = demo_mod.DemoBridge()
+    lock = CountingLock()
+    base = (0x30, 0, 0, 0)
+    body = _patch_body()
+    assert bridge.write_record_blocks("patch", base, body, lock=lock) == []
+    assert lock.enters == 1
+    assert lock.exits == 1
+    assert bridge.record_writes == [("patch", tuple(base))]
+    assert bridge.read_record("patch", base) == body

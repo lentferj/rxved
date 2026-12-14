@@ -433,8 +433,8 @@ warn_unused_ignores = false
 # legacy suppressions above.
 module = [
     "xv.layouts", "xv.records", "xv.codec", "xv.syxdb", "xv.smf",
-    "xv.importer", "xv.capture", "xv.restore", "xv.preview", "xv.jv",
-    "xv.jvconvert",
+    "xv.importer", "xv.importplan", "xv.capture", "xv.restore", "xv.preview",
+    "xv.jv", "xv.jvconvert", "xv.userwrite",
     "rxved.dbcli", "rxved.syxdblib", "rxved.syxdbui",
     "rxved.picker", "rxved.library_capture", "rxved.library_preview",
 ]

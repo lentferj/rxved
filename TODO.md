@@ -450,3 +450,31 @@ Open, in order:
 - **whether the 0.5 s settle can be shorter.** It is a guess copied from
   the §19 probe, not a measurement.
 
+## 21. Loading library and file records into the user banks
+
+**Status:** implemented (offline parts and the CLI/TUI flows); hardware
+validation open.
+
+`rxvcli db-load` writes stored patch or rhythm records into the `USER`
+or `R-USER` bank slots, taken from the library or from a file, mapped by
+`--whole` or `--map SRC:DST`. It takes a full backup of all three user
+banks first, refuses what it must refuse (a bank other than `USER` or
+`R-USER`; a patch aimed at `R-USER` or a rhythm set at `USER`; two
+records aimed at one slot; a slot outside the bank; a record of the
+wrong width), skips records identical to what a slot already holds,
+verifies every block by read-back, and `rxvcli db-undo-load BACKUP
+--yes` writes back only the slots the run changed. The library screen's
+`i` and its file binding open the same mapping-and-fence flow in the
+TUI. Performances are not written by it at all.
+
+Open, in order:
+
+- **run against the hardware.** The feature has not been run against
+  the hardware; a full 196-slot capture after a load-and-undo cycle is
+  still to be compared with the verified backup.
+- **the "identical" check compares bytes only**, so a record that
+  differs only in a name field is a write, not a skip.
+- **performances, deliberately out of scope.** An XV performance names
+  its patches by Bank Select MSB/LSB + Program Change, so a
+  performance pointing at USER patches breaks when those patches
+  land in different slots.

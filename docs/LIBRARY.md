@@ -11,13 +11,14 @@ records: patches, rhythm sets and performances. It is built on
 not a librarian: nothing is selected, and nothing is written to stored
 user memory except by `db-restore`, which puts **one** stored patch or
 rhythm record into a user slot it names, and only after writing a full
-backup of all three user banks to its own file. A pre-listen loads the
-**temporary patch area** -- the edit buffer, discarded at power-off -- and
-nothing else.
+backup of all three user banks to its own file; `db-load` does the same
+for a mapped batch, and `db-undo-load` is the way back from one. A
+pre-listen loads the **temporary patch area** -- the edit buffer,
+discarded at power-off -- and nothing else.
 
 See `docs/RESOLUTION_NOTES.md` §14 for the evidence and decisions behind
-the record layouts, §§19-20 for JV-1080 conversion, and `TODO.md` items
-8, 12, 14-17 and 20 for what is still open.
+the record layouts, §§19-20 for JV-1080 conversion, §21 for the load,
+and `TODO.md` items 8, 12, 14-17, 20 and 21 for what is still open.
 
 ## What it is, and what it is not
 
@@ -40,22 +41,27 @@ The library holds native XV-2020 user-memory records. You can:
   patch area (the edit buffer), every block is read back, and `p` plays a
   short phrase so it can be heard;
 - write one stored patch or rhythm record back into a user slot, from the
-  command line, with the destination backed up first.
+  command line, with the destination backed up first;
+- load stored patch or rhythm records into user slots in bulk, from the
+  command line (`db-load`) or from the library screen's `i` and its file
+  binding, with the overwritten slots named and backed up first.
 
-It is **not** a hardware librarian. No sound is selected by the library,
-and the TUI has no send path: `i` and `a` stay refused on the library
-screen. A pre-listen and a JV-1080 conversion are the device writes the
-TUI offers, and both are bounded to temporary areas: a pre-listen writes
+It is **not** a hardware librarian. No sound is selected by the library.
+A pre-listen and a JV-1080 conversion are the device writes the TUI
+offers, and both are bounded to temporary areas: a pre-listen writes
 the edit buffer, gated by `w`, verified block by block, and replaced
-again by the next preview or power cycle; a conversion goes through the
-JV temporary patch area and restores the edit buffer afterwards (see
-"Converting JV-1080 patches through the unit" below). `db-restore` is
-the one device write this wave adds, and it is fenced the way
-`perf-store` is: a full
-user-bank backup is written and read back first (an incomplete backup is
+again by the next preview or power cycle; a conversion goes through
+the JV temporary patch area and restores the edit buffer afterwards
+(see "Converting JV-1080 patches through the unit" below). The
+one-record `db-restore` and the batch load are fenced the way
+`perf-store` is: a full user-bank backup is written and read back first
+(an incomplete backup is
 a refusal, not a warning), the destination is named with the contents it
 is about to lose, `--yes` is required, and every block is read back and
-compared afterwards. A performance is not restorable this way -- it has
+compared afterwards. The batch load is fenced the same way, plus a
+mapping-and-fire screen in the TUI (see "Loading records into the user
+banks" below), and names every destination it overwrites with the name
+it holds. A performance is not restorable this way -- it has
 one writer already (`perf-restore`), and one writer per area is what keeps
 the fence auditable.
 
@@ -226,6 +232,65 @@ beside the file, suggests importing that instead.
 
 Hardware batch validation is still open (TODO 20).
 
+## Loading records into the user banks
+
+The load is a batch write of stored patch and rhythm records into the
+`USER` or `R-USER` bank slots. It is modelled on the import flow of the
+sibling project tg500ed: records are chosen (from the library, or from a
+file), mapped to destination slots, then written.
+
+`rxvcli db-load (--file PATH [--record N ...] | --id N ...) --bank USER|R-USER (--whole | --map SRC:DST ...) --yes [--gap SECONDS] [--backup PATH] [--db PATH]`
+
+- `--whole` maps source record 1..n to slots 1..n; `--map` takes
+  explicit `source_index:slot` pairs (both 1-based, the source index
+  into the chosen records).
+- Without `--yes` it prints the full plan -- one line per destination
+  slot, naming the record going in and the name it will replace -- and
+  exits 2 having sent nothing.
+- It takes a full backup of all three user banks (`USER`, `R-USER`,
+  `P-USER`: 196 slots) to its own file before the first write, and
+  refuses if that backup is incomplete.
+- Each destination is verified by reading every block back; a block
+  that does not match is reported, not claimed as written.
+- Records identical to what a slot already holds are skipped, and said
+  to be identical.
+- The default pace is 0.1 s per message (`--gap`), the only pace proven
+  on the maintainer's unit.
+- Exit codes: 0 complete, 1 partial or a block that did not verify, 2
+  usage, 130 interrupt.
+
+What the load refuses, before anything is sent: a bank that is not
+`USER` or `R-USER`; a patch aimed at `R-USER` or a rhythm set at
+`USER`; two records aimed at one slot; a slot outside the bank; a
+record of the wrong width. Performances are not written by this
+feature at all -- `perf-store` and `perf-restore` remain the only
+`P-USER` writers.
+
+`rxvcli db-undo-load BACKUP --yes` writes back only the slots that a
+load run changed (the run records them in a `<backup>.changed.json`
+file beside the backup), through the same fence, taking its own
+backup first. It is the way back from a load.
+
+TUI: the library screen's `i` (send) hands the rows on screen to the
+load flow instead of refusing; a second binding on the same screen
+loads a file directly, without importing it into the library first.
+Both open the same mapping screen: one row per source record with `#`,
+name, target slot, state (`free`/`overwrites`/`identical`/`refused`)
+and what the target currently holds; `space` assigns, digits then
+`enter` type a slot, `u` unassigns, `A` assigns all, `ctrl+s` accepts.
+Then a separate fence screen lists every slot that will be overwritten,
+with the name it holds; `a` arms, `w` fires, and moving the cursor or
+pressing any other key disarms. The write runs in a worker that does
+MIDI only, with the progress modal and `Esc` cancelling after the
+record in flight; the run ends with a report modal naming what was
+written, what did not verify, the backup path and the undo command.
+
+Not established yet: the feature has not been run against the hardware;
+a full 196-slot capture after a load-and-undo cycle is still to be
+compared with the verified backup; and the "identical" check compares
+bytes only, so a record that differs only in a name field is a write,
+not a skip.
+
 ## Command line
 
 `--db PATH` goes **after** the subcommand; globals (`--demo`, `--port`,
@@ -240,13 +305,16 @@ a bridge, even with `--scan`.
 | `db-fav` / `db-rate` / `db-tag` / `db-note ID` | needs an existing library; no creation |
 | `db-dedupe` | `--report` (default) or `--discard` (local and permanent) |
 | `db-capture` | repeated `--bank {USER,R-USER,P-USER}`, optional repeated `--slot N` (1-based) |
+| `db-load` | `(--file PATH [--record N ...]` / `--id N ...`), `--bank USER\|R-USER`, `--whole` or `--map SRC:DST`, `--yes`, `--gap SECONDS`, `--backup PATH`, `--db PATH` (see "Loading records into the user banks") |
+| `db-undo-load BACKUP` | writes back only the slots a load run changed; takes its own backup first |
 
 Exit codes:
 
 - `0`: clean;
 - `1`: any rejected frame or record, any rolled-back file, a failed dedupe
   discard, a partial/cancelled capture, or a partial JV conversion or a
-  failed JV edit-buffer restore;
+  failed JV edit-buffer restore; a partial load or a block that did not
+  verify;
 - `2`: usage error or preflight refusal before MIDI or library access;
 - `130`: interrupt.
 
@@ -299,7 +367,9 @@ entry against the real bindings:
   `p` auditions it (see "Pre-listen" in `docs/RESOLUTION_NOTES.md` §17);
 - `f`, `*`, `t`, `n`, `/`, `V`, `v`, `s`: favourite, rating, tags, note,
   search, rating filter, view, sort;
-- `i` (send) and `a` (auto-preview): refused plainly, nothing persisted, and
+- `i` (send) hands the rows on screen to the load flow (see "Loading
+  records into the user banks" below);
+- `a` (auto-preview) stays refused plainly, nothing persisted, and is
   therefore not in the legend.
 
 The capture modal owns the keys while it is open, and app keys do not fire

@@ -1474,3 +1474,71 @@ duplicate policy.
   sound differs (§19).
 - JV performances and rhythm sets: not converted, refused by name.
 - Whether the 0.5 s settle can be shorter.
+
+## §21 — Loading records into the user banks (2026-12-14)
+
+**What this is.** A batch load: stored patch and rhythm records are
+written into the `USER` or `R-USER` bank slots, taken from library
+records (`--id N`) or file records (`--file PATH` plus `--record N`),
+mapped by `--whole` or `--map SRC:DST`. It is modelled on the import
+flow of the sibling project tg500ed. Performances are not written by
+it at all; `perf-store` and `perf-restore` remain the only `P-USER`
+writers.
+
+**Where it sits.** `rxvcli db-load` is a new command; `rxvcli
+db-undo-load BACKUP --yes` is the way back, writing only the slots a
+load run changed (the run records them in a `<backup>.changed.json`
+file beside the backup).
+
+**The command.** `rxvcli db-load (--file PATH [--record N ...] | --id N ...) --bank USER|R-USER (--whole | --map SRC:DST ...) --yes [--gap SECONDS] [--backup PATH] [--db PATH]`
+
+- Without `--yes` it prints the full plan -- one line per destination
+  slot, naming the record going in and the name it will replace -- and
+  exits 2 having sent nothing.
+- Refusals, before anything is sent: a bank that is not `USER` or
+  `R-USER`; a patch aimed at `R-USER` or a rhythm set at `USER`; two
+  records aimed at one slot; a slot outside the bank; a record of the
+  wrong width.
+- It takes a full backup of all three user banks (`USER`, `R-USER`,
+  `P-USER`: 196 slots) to its own file before the first write, and
+  refuses if that backup is incomplete.
+- Each destination is verified by reading every block back; a block
+  that does not match is reported, not claimed as written.
+- Records identical to what a slot already holds are skipped, and said
+  to be identical.
+- The default pace is 0.1 s per message (`--gap`), the only pace proven
+  on the maintainer's unit.
+- Exit codes: 0 complete, 1 partial or a block that did not verify, 2
+  usage, 130 interrupt. An interrupt mid-record reports that the slot
+  may be partially written, and names the backup.
+
+**The TUI.** The library screen's `i` (send) hands the rows on screen
+to the load flow instead of refusing; a second binding on the same
+screen loads a file directly, without importing it into the library
+first. Both open the same mapping screen: one row per source record
+with `#`, name, target slot, state (`free`/`overwrites`/`identical`/
+`refused`) and what the target currently holds; `space` assigns,
+digits then `enter` type a slot, `u` unassigns, `A` assigns all,
+`ctrl+s` accepts. Then a separate fence screen lists every slot that
+will be overwritten, with the name it holds; `a` arms, `w` fires,
+and moving the cursor or pressing any other key disarms. The write
+runs in a worker that does MIDI only, with the progress modal and
+`Esc` cancelling after the record in flight; the run ends with a
+report modal naming what was written, what did not verify, the backup
+path and the undo command.
+
+**The fence wording (proposal for CLAUDE.md).** "The third fenced
+user-memory write is a batch load: `rxvcli db-load`, its TUI
+mapping-and-fence flow, and `db-undo-load` for the way back. All of
+them take a full three-bank backup first, name every destination they
+overwrite by its current name, verify every block by read-back, and
+are never one keystroke from the browser. Adding a fourth remains a
+decision to make deliberately."
+
+**Still unestablished.**
+
+- The feature has not been run against the hardware.
+- A full 196-slot capture after a load-and-undo cycle is still to be
+  compared with the verified backup.
+- The "identical" check compares bytes only, so a record that differs
+  only in a name field is a write, not a skip.
